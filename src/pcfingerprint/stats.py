@@ -164,27 +164,55 @@ def compute_class_distribution_metrics(
     return metrics
 
 
-def compute_height_bin_edges(z_max: float, bin_width: float = 1.0) -> np.ndarray:
-    """Compute equally spaced height bin edges from 0 up to (at least) ``z_max``.
+def compute_height_bin_edges(
+    z_min: float,
+    z_max: float,
+    bin_width: float = 1.0,
+    start: float | None = None,
+) -> np.ndarray:
+    """Compute equally spaced height bin edges covering ``z_min`` to ``z_max``.
 
-    The number of bins is ``ceil(z_max / bin_width)``, with at least one bin. To compare
-    several point clouds, compute the edges once from the maximum height of all of them
-    and use the same edges for each cloud.
+    By default, the first edge is the largest value of the form ``(k + 0.5) * bin_width``
+    (k an integer) that is not above ``z_min``. The bins are then centred on multiples of
+    the bin width, e.g. -0.5 to 0.5, 0.5 to 1.5, ... for a bin width of 1. This keeps
+    a flat ground at a round height (such as z = 0) in the middle of a bin instead of
+    on a bin edge, where small height differences would move ground points between bins.
+    Set ``start`` to choose the first edge yourself, e.g. for terrain at a non-round height.
 
+    Bins are added until ``z_max`` is covered, with at least one bin. To compare several
+    point clouds, compute the edges once from the minimum and maximum height of all of
+    them and use the same edges for each cloud.
+
+    :param z_min: Minimum height that the bins must cover
+    :type z_min: float
     :param z_max: Maximum height that the bins must cover
     :type z_max: float
     :param bin_width: Width of each bin, in the units of z
     :type bin_width: float
+    :param start: First bin edge. If None (default), it is derived from ``z_min`` as
+        described above. If it is above ``z_min``, heights below it are not covered.
+    :type start: float | None
 
-    :return: Bin edges, starting at 0
+    :return: Bin edges
     :rtype: np.ndarray
     """
     if not bin_width > 0:
         raise ValueError(f"bin_width must be positive, got {bin_width}")
-    if not np.isfinite(z_max):
-        raise ValueError(f"z_max must be finite, got {z_max}")
-    n_bins = max(1, int(np.ceil(z_max / bin_width)))
-    return np.arange(n_bins + 1) * bin_width
+    if not (np.isfinite(z_min) and np.isfinite(z_max)):
+        raise ValueError(f"z_min and z_max must be finite, got {z_min} and {z_max}")
+    if z_min > z_max:
+        raise ValueError(f"z_min must not be larger than z_max, got {z_min} > {z_max}")
+    if start is None:
+        start = (np.floor(z_min / bin_width - 0.5) + 0.5) * bin_width
+    elif not np.isfinite(start):
+        raise ValueError(f"start must be finite, got {start}")
+    elif start > z_min:
+        logger.warning(
+            f"Height bins start at {start:g}, above the minimum height {z_min:g}. "
+            "Points below the first bin are not binned."
+        )
+    n_bins = max(1, int(np.ceil((z_max - start) / bin_width)))
+    return start + np.arange(n_bins + 1) * bin_width
 
 
 def compute_height_bin_metrics(z, bin_edges: Sequence[float] | np.ndarray) -> dict:
@@ -194,8 +222,8 @@ def compute_height_bin_metrics(z, bin_edges: Sequence[float] | np.ndarray) -> di
     - fraction of points in each height bin
     - normalized vertical entropy of the height distribution
 
-    Bins are half-open ``[lower, upper)``, except the last bin, which also includes its
-    upper edge. Points outside the bin edges (and NaN heights) are not binned; they are
+    Bins are numbered from 0 (the lowest bin) upwards. They are half-open
+    ``[lower, upper)``, except the last bin, which also includes its upper edge. Points outside the bin edges (and NaN heights) are not binned; they are
     counted under "number of points outside height bins". Fractions and the entropy are
     computed from the binned points only.
 
@@ -239,11 +267,8 @@ def compute_height_bin_metrics(z, bin_edges: Sequence[float] | np.ndarray) -> di
         "total points": total_points,
         "number of points outside height bins": total_points - binned_points,
     }
-    for lower, upper, count, fraction in zip(
-        bin_edges[:-1], bin_edges[1:], counts, fractions
-    ):
-        label = f"{lower:g} to {upper:g}"
-        metrics[f"number of points in height bin {label}"] = int(count)
-        metrics[f"fraction of points in height bin {label}"] = fraction
+    for i, (count, fraction) in enumerate(zip(counts, fractions)):
+        metrics[f"number of points in height bin {i}"] = int(count)
+        metrics[f"fraction of points in height bin {i}"] = fraction
     metrics["vertical entropy (normalized)"] = entropy
     return metrics

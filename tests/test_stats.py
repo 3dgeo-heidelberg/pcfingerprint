@@ -47,28 +47,61 @@ def test_compute_statistics_invalid_percentile():
 
 
 @pytest.mark.parametrize(
-    "z_max,bin_width,expected",
+    "z_min,z_max,bin_width,expected",
     [
-        (25.0, 1.0, np.arange(26, dtype=float)),
-        (24.3, 1.0, np.arange(26, dtype=float)),
-        (5.0, 2.0, np.array([0.0, 2.0, 4.0, 6.0])),
-        (0.0, 1.0, np.array([0.0, 1.0])),
-        (-3.0, 1.0, np.array([0.0, 1.0])),
+        # bins are centred on multiples of the bin width: ground at z = 0 is in bin 0
+        (0.0, 25.0, 1.0, np.arange(27) - 0.5),
+        (-0.1181, 25.2287, 1.0, np.arange(27) - 0.5),
+        (0.2, 24.3, 1.0, np.arange(26) - 0.5),
+        (0.0, 5.0, 2.0, np.array([-1.0, 1.0, 3.0, 5.0])),
+        (312.7, 315.0, 1.0, np.array([312.5, 313.5, 314.5, 315.5])),
+        # z_min exactly on a half-width value
+        (-1.5, 0.5, 1.0, np.array([-1.5, -0.5, 0.5])),
+        (-3.0, 1.0, 2.0, np.array([-3.0, -1.0, 1.0])),
+        (3.0, 3.0, 1.0, np.array([2.5, 3.5])),
     ],
 )
-def test_compute_height_bin_edges(z_max, bin_width, expected):
-    np.testing.assert_allclose(compute_height_bin_edges(z_max, bin_width), expected)
+def test_compute_height_bin_edges(z_min, z_max, bin_width, expected):
+    np.testing.assert_allclose(
+        compute_height_bin_edges(z_min, z_max, bin_width), expected
+    )
+
+
+@pytest.mark.parametrize(
+    "start,expected",
+    [
+        (0.1, np.array([0.1, 1.1, 2.1, 3.1])),
+        (-1.0, np.array([-1.0, 0.0, 1.0, 2.0, 3.0])),
+    ],
+)
+def test_compute_height_bin_edges_start(start, expected):
+    np.testing.assert_allclose(
+        compute_height_bin_edges(0.2, 3.0, 1.0, start=start), expected
+    )
+
+
+def test_compute_height_bin_edges_start_above_min_warns(caplog):
+    caplog.set_level("WARNING")
+    edges = compute_height_bin_edges(0.2, 3.0, 1.0, start=1.0)
+    np.testing.assert_allclose(edges, [1.0, 2.0, 3.0])
+    assert "above the minimum height" in caplog.text
+
+
+def test_compute_height_bin_edges_invalid_start():
+    with pytest.raises(ValueError):
+        compute_height_bin_edges(0.0, 1.0, 1.0, start=np.nan)
 
 
 @pytest.mark.parametrize("bin_width", [0.0, -1.0])
 def test_compute_height_bin_edges_invalid_width(bin_width):
     with pytest.raises(ValueError):
-        compute_height_bin_edges(10.0, bin_width)
+        compute_height_bin_edges(0.0, 10.0, bin_width)
 
 
-def test_compute_height_bin_edges_invalid_z_max():
+@pytest.mark.parametrize("z_min,z_max", [(np.nan, 1.0), (0.0, np.inf), (2.0, 1.0)])
+def test_compute_height_bin_edges_invalid_range(z_min, z_max):
     with pytest.raises(ValueError):
-        compute_height_bin_edges(np.nan, 1.0)
+        compute_height_bin_edges(z_min, z_max, 1.0)
 
 
 def test_compute_height_bin_metrics_counts_and_fractions():
@@ -78,12 +111,12 @@ def test_compute_height_bin_metrics_counts_and_fractions():
 
     assert metrics["total points"] == 8
     assert metrics["number of points outside height bins"] == 3
-    assert metrics["number of points in height bin 0 to 1"] == 2
-    assert metrics["number of points in height bin 1 to 2"] == 1
-    assert metrics["number of points in height bin 2 to 3"] == 2
-    assert metrics["fraction of points in height bin 0 to 1"] == pytest.approx(0.4)
-    assert metrics["fraction of points in height bin 1 to 2"] == pytest.approx(0.2)
-    assert metrics["fraction of points in height bin 2 to 3"] == pytest.approx(0.4)
+    assert metrics["number of points in height bin 0"] == 2
+    assert metrics["number of points in height bin 1"] == 1
+    assert metrics["number of points in height bin 2"] == 2
+    assert metrics["fraction of points in height bin 0"] == pytest.approx(0.4)
+    assert metrics["fraction of points in height bin 1"] == pytest.approx(0.2)
+    assert metrics["fraction of points in height bin 2"] == pytest.approx(0.4)
 
 
 def test_compute_height_bin_metrics_key_order():
@@ -91,10 +124,10 @@ def test_compute_height_bin_metrics_key_order():
     assert list(metrics) == [
         "total points",
         "number of points outside height bins",
-        "number of points in height bin 0 to 1",
-        "fraction of points in height bin 0 to 1",
-        "number of points in height bin 1 to 2",
-        "fraction of points in height bin 1 to 2",
+        "number of points in height bin 0",
+        "fraction of points in height bin 0",
+        "number of points in height bin 1",
+        "fraction of points in height bin 1",
         "vertical entropy (normalized)",
     ]
 
@@ -135,20 +168,21 @@ def test_compute_height_bin_metrics_entropy_independent_of_point_count():
 def test_compute_height_bin_metrics_one_bin_entropy_nan():
     metrics = compute_height_bin_metrics([0.5, 0.7], [0, 1])
     assert np.isnan(metrics["vertical entropy (normalized)"])
-    assert metrics["fraction of points in height bin 0 to 1"] == pytest.approx(1.0)
+    assert metrics["fraction of points in height bin 0"] == pytest.approx(1.0)
 
 
 def test_compute_height_bin_metrics_no_points_in_bins():
     metrics = compute_height_bin_metrics([5.0, 6.0], [0, 1, 2])
     assert metrics["number of points outside height bins"] == 2
-    assert np.isnan(metrics["fraction of points in height bin 0 to 1"])
+    assert np.isnan(metrics["fraction of points in height bin 0"])
     assert np.isnan(metrics["vertical entropy (normalized)"])
 
 
-def test_compute_height_bin_metrics_non_integer_edges():
-    metrics = compute_height_bin_metrics([0.1, 0.6], [0, 0.5, 1.0])
-    assert metrics["number of points in height bin 0 to 0.5"] == 1
-    assert metrics["number of points in height bin 0.5 to 1"] == 1
+def test_compute_height_bin_metrics_non_integer_and_negative_edges():
+    metrics = compute_height_bin_metrics([-0.4, 0.1, 0.6], [-0.5, 0, 0.5, 1.0])
+    assert metrics["number of points in height bin 0"] == 1
+    assert metrics["number of points in height bin 1"] == 1
+    assert metrics["number of points in height bin 2"] == 1
 
 
 @pytest.mark.parametrize("edges", [[0], [0, 1, 1], [2, 1], [[0, 1], [1, 2]]])

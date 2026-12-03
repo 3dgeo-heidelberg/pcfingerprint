@@ -16,6 +16,7 @@ from pcfingerprint.vis_common import (
     prepare_distance_scatter_comp_data,
     prepare_distance_scatter_ref_data,
     prepare_histogram_data_per_class,
+    vertical_profile_steps,
 )
 
 logger = logging.getLogger("pcfingerprint")
@@ -536,3 +537,40 @@ def plot_histogram_per_class(
         figs.append(fig)
 
     return figs, classes
+
+
+def plot_vertical_profile(
+    profiles: list,
+    bin_edges,
+    labels: list[str],
+    ylabel: str = "z",
+):
+    """
+    Plot the vertical profiles (fraction of points per height bin) of several point clouds
+    in one figure, with height on the y-axis.
+
+    :param profiles: Fraction of points per height bin (0 to 1), one array per point cloud.
+        All arrays use the same ``bin_edges``.
+    :type profiles: list[np.ndarray]
+    :param bin_edges: Height bin edges, one more than the number of bins
+    :type bin_edges: np.ndarray
+    :param labels: Legend label per profile, e.g. "Reference Point Cloud"
+    :type labels: list[str]
+    :param ylabel: Label of the height axis
+    :type ylabel: str
+    """
+    fig, ax = plt.subplots(figsize=(7, 7))
+    colors = plt.get_cmap("tab10")
+    for i, (fractions, label) in enumerate(zip(profiles, labels)):
+        x, y = vertical_profile_steps(fractions, bin_edges)
+        ax.plot(x * 100, y, color=colors(i % 10), lw=2, label=label)
+    ax.set_xlabel("Fraction of points (%)")
+    ax.set_ylabel(ylabel)
+    ax.set_title("Vertical profile")
+    ax.set_xlim(left=0)
+    ax.set_ylim(bin_edges[0], bin_edges[-1])
+    ax.minorticks_on()
+    ax.set_axisbelow(True)
+    ax.legend()
+    fig.tight_layout()
+    return fig

@@ -20,6 +20,7 @@ from pcfingerprint.vis_common import (
     prepare_distance_scatter_comp_data,
     prepare_distance_scatter_ref_data,
     prepare_histogram_data_per_class,
+    vertical_profile_steps,
 )
 
 logger = logging.getLogger("pcfingerprint")
@@ -575,3 +576,61 @@ def plot_histogram_per_class(
         figs.append(fig)
 
     return figs, classes
+
+
+def plot_vertical_profile(
+    profiles: list,
+    bin_edges,
+    labels: list[str],
+    ylabel: str = "z",
+) -> go.Figure:
+    """
+    Plot the vertical profiles (fraction of points per height bin) of several point clouds
+    in one figure, with height on the y-axis.
+
+    :param profiles: Fraction of points per height bin (0 to 1), one array per point cloud.
+        All arrays use the same ``bin_edges``.
+    :type profiles: list[np.ndarray]
+    :param bin_edges: Height bin edges, one more than the number of bins
+    :type bin_edges: np.ndarray
+    :param labels: Legend label per profile, e.g. "Reference Point Cloud"
+    :type labels: list[str]
+    :param ylabel: Label of the height axis
+    :type ylabel: str
+    """
+    bin_edges = np.asarray(bin_edges, dtype=float)
+    colors = px.colors.qualitative.Plotly
+    n_bins = bin_edges.shape[0] - 1
+    # per step point: bin index, lower edge, upper edge (each bin has two points)
+    customdata = np.repeat(
+        np.column_stack([np.arange(n_bins), bin_edges[:-1], bin_edges[1:]]), 2, axis=0
+    )
+    fig = go.Figure()
+    for i, (fractions, label) in enumerate(zip(profiles, labels)):
+        x, y = vertical_profile_steps(fractions, bin_edges)
+        fig.add_trace(
+            go.Scatter(
+                x=x * 100,
+                y=y,
+                mode="lines",
+                name=label,
+                line={"color": colors[i % len(colors)], "width": 2},
+                customdata=customdata,
+                hovertemplate=(
+                    "bin %{customdata[0]:.0f} (%{customdata[1]:g} to "
+                    "%{customdata[2]:g}): %{x:.2f}%<extra>%{fullData.name}</extra>"
+                ),
+            )
+        )
+    fig.update_layout(
+        template="plotly_white",
+        title="Vertical profile",
+        xaxis_title="Fraction of points (%)",
+        yaxis_title=ylabel,
+        hovermode="y unified",
+    )
+    # start at 0 and leave some headroom so the largest value does not touch the edge
+    x_max = max((np.nanmax(p) for p in profiles if np.any(np.isfinite(p))), default=0.0)
+    fig.update_xaxes(range=[0, max(x_max * 100 * 1.05, 1.0)])
+    fig.update_yaxes(range=[bin_edges[0], bin_edges[-1]])
+    return fig

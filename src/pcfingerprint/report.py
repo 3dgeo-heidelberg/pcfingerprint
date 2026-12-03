@@ -420,8 +420,8 @@ def _metrics_table(
 
     Rows are taken from the keys of ``metrics_reference``. Values are formatted
     by key name: keys containing "fraction" as percentages, keys containing
-    "number" (or equal to "total points") as integers with thousand separators.
-    Other values are left as they are.
+    "number" (or equal to "total points") as integers with thousand separators,
+    other numbers with four decimal places. Missing values (NaN) are shown as "n/a".
 
     :param metrics_reference: Metrics of the reference point cloud
     :type metrics_reference: dict
@@ -452,15 +452,26 @@ def _metrics_table(
     for k in keys:
         rows = df[label_column] == k
         if "fraction" in k:
-            df.loc[rows, value_columns] = df.loc[rows, value_columns].map(
-                lambda x: f"{x:.3%}"
-            )
+            fmt = "{:.3%}"
         elif "number" in k or k == "total points":
             # as integer with comma as thousand separator
-            df.loc[rows, value_columns] = df.loc[rows, value_columns].map(
-                lambda x: f"{int(x):,}"
-            )
+            fmt = "{:,.0f}"
+        else:
+            fmt = "{:.4f}"
+        df.loc[rows, value_columns] = df.loc[rows, value_columns].map(
+            partial(_format_metric_value, fmt=fmt)
+        )
     return DataFrameTable(df, caption=caption)
+
+
+def _format_metric_value(value, fmt: str) -> str:
+    """Format a numeric table value with ``fmt``; NaN becomes "n/a", non-numbers are kept as text."""
+    try:
+        if np.isnan(value):
+            return "n/a"
+    except TypeError:
+        return str(value)
+    return fmt.format(value)
 
 
 def _summary_stats_table(metric: Metric, percentiles: Sequence[float] | None = None):
@@ -702,6 +713,56 @@ def _add_metrics_to_section(
     return bool(content_tables or content_hists or content_hists_per_class)
 
 
+def _vertical_profile_figure(
+    report, metrics: list[dict], bin_edges: np.ndarray, vis_backend: str
+):
+    """Plot the vertical profiles from height bin metrics, save the figure and return the report figure.
+
+    :param report: Report the figure is saved for
+    :param metrics: Height bin metrics (see :func:`stats.compute_height_bin_metrics`), reference first
+    :type metrics: list[dict]
+    :param bin_edges: Height bin edges used for the metrics
+    :type bin_edges: np.ndarray
+    :param vis_backend: "matplotlib" or "plotly"
+    :type vis_backend: str
+    """
+    n_bins = len(bin_edges) - 1
+    profiles = [
+        np.array(
+            [m[f"fraction of points in height bin {i}"] for i in range(n_bins)],
+            dtype=float,
+        )
+        for m in metrics
+    ]
+    labels = ["Reference Point Cloud"] + [
+        f"Comparison Point Cloud {i + 1}" for i in range(len(metrics) - 1)
+    ]
+    caption = "Vertical profile: fraction of points per height bin"
+
+    if vis_backend == "matplotlib":
+        from pcfingerprint.vis_matplotlib import plot_vertical_profile
+
+        fig = plot_vertical_profile(profiles, bin_edges, labels)
+        fig_file = report.target_folder / IMG_FOLDER / "vertical_profile.png"
+        fig.savefig(fig_file, format="png")
+        plt.close(fig)
+        return MatplotlibFigure(
+            image_path=fig_file.relative_to(report.target_folder), caption=caption
+        )
+    elif vis_backend == "plotly":
+        from pcfingerprint.vis_plotly import plot_vertical_profile
+
+        fig = plot_vertical_profile(profiles, bin_edges, labels)
+        fig_file = report.target_folder / IMG_FOLDER / "vertical_profile.html"
+        fig.write_html(fig_file, config={"responsive": True})
+        return IFrameFigure(
+            html_path=fig_file.relative_to(report.target_folder), caption=caption
+        )
+    raise NotImplementedError(
+        f"Visualization backend {vis_backend} not supported for the vertical profile."
+    )
+
+
 def generate_report(
     reference_pc,
     compare_pcs: list,
@@ -713,6 +774,9 @@ def generate_report(
     outlier_statistics: bool = False,
     return_number_metrics: bool = False,
     class_distribution: bool = False,
+    height_metrics: bool = False,
+    height_bin_width: float = 1.0,
+    height_bin_start: float | None = None,
     class_mapping: dict[int, str] | None = None,
     visualizations: list[str] | None = None,
     vis_backend: str = "matplotlib",
@@ -738,6 +802,12 @@ def generate_report(
     :type return_number_metrics: bool
     :param class_distribution: Whether to include class distribution metrics.
     :type class_distribution: bool
+    :param height_metrics: Whether to include height distribution metrics (points per height bin and vertical entropy) and a vertical profile plot, computed from z as stored.
+    :type height_metrics: bool
+    :param height_bin_width: Width of the height bins. The bins cover the z range of all point clouds and are the same for all point clouds.
+    :type height_bin_width: float
+    :param height_bin_start: First height bin edge. If None, the bins are centred on multiples of the bin width, starting at the largest ``(k + 0.5) * height_bin_width`` not above the minimum z (see :func:`stats.compute_height_bin_edges`).
+    :type height_bin_start: float | None
     :param visualizations: Visualization types to include.
     :type visualizations: list[str]
     :param vis_backend: Visualization backend to use.
@@ -754,8 +824,7 @@ def generate_report(
     output_path = Path(output_folder)
     output_path.mkdir(parents=True, exist_ok=True)
 
-    if summary_statistics or return_number_metrics:
-        from pcfingerprint import stats
+    from pcfingerprint import stats
 
     # Create report
     filename = "index.html"
@@ -983,6 +1052,41 @@ def generate_report(
 
         section.add_content({"class_distribution_table": table})
         block_content["section_class_distribution_metrics"] = section
+
+    if height_metrics:
+        section = Section(section_title="Height Distribution Metrics")
+        logger.info("Computing height distribution metrics...")
+        z_reference = reference_pc.coords[:, 2]
+        z_compares = [compare_pc.coords[:, 2] for compare_pc in compare_pcs]
+        # shared bin edges, so that the metrics are comparable between point clouds
+        z_min = min(np.nanmin(z) for z in [z_reference] + z_compares)
+        z_max = max(np.nanmax(z) for z in [z_reference] + z_compares)
+        bin_edges = stats.compute_height_bin_edges(
+            z_min, z_max, height_bin_width, start=height_bin_start
+        )
+
+        metrics_reference = stats.compute_height_bin_metrics(z_reference, bin_edges)
+        metrics_compare = [
+            stats.compute_height_bin_metrics(z, bin_edges) for z in z_compares
+        ]
+        table = _metrics_table(
+            metrics_reference,
+            metrics_compare,
+            caption=(
+                f"Height Distribution Metrics: {len(bin_edges) - 1} height bins of "
+                f"width {height_bin_width:g}, bin 0 starting at z = {bin_edges[0]:g}"
+            ),
+            label_column="Metrics",
+        )
+        profile_figure = _vertical_profile_figure(
+            report,
+            [metrics_reference] + metrics_compare,
+            bin_edges,
+            vis_backend,
+        )
+        section.add_content({"vertical_profile": profile_figure})
+        section.add_content({"height_distribution_table": table})
+        block_content["section_height_distribution_metrics"] = section
 
     # section for distance metrics
     if distance_list is not None and len(distance_list) > 0:
