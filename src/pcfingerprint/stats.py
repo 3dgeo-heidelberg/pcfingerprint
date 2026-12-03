@@ -162,3 +162,88 @@ def compute_class_distribution_metrics(
         metrics[f"number of points in class {class_name}"] = count
         metrics[f"fraction of points in class {class_name}"] = count / total_points
     return metrics
+
+
+def compute_height_bin_edges(z_max: float, bin_width: float = 1.0) -> np.ndarray:
+    """Compute equally spaced height bin edges from 0 up to (at least) ``z_max``.
+
+    The number of bins is ``ceil(z_max / bin_width)``, with at least one bin. To compare
+    several point clouds, compute the edges once from the maximum height of all of them
+    and use the same edges for each cloud.
+
+    :param z_max: Maximum height that the bins must cover
+    :type z_max: float
+    :param bin_width: Width of each bin, in the units of z
+    :type bin_width: float
+
+    :return: Bin edges, starting at 0
+    :rtype: np.ndarray
+    """
+    if not bin_width > 0:
+        raise ValueError(f"bin_width must be positive, got {bin_width}")
+    if not np.isfinite(z_max):
+        raise ValueError(f"z_max must be finite, got {z_max}")
+    n_bins = max(1, int(np.ceil(z_max / bin_width)))
+    return np.arange(n_bins + 1) * bin_width
+
+
+def compute_height_bin_metrics(z, bin_edges: Sequence[float] | np.ndarray) -> dict:
+    """
+    Function to compute height distribution metrics from binned heights, including:
+    - number of points in each height bin
+    - fraction of points in each height bin
+    - normalized vertical entropy of the height distribution
+
+    Bins are half-open ``[lower, upper)``, except the last bin, which also includes its
+    upper edge. Points outside the bin edges (and NaN heights) are not binned; they are
+    counted under "number of points outside height bins". Fractions and the entropy are
+    computed from the binned points only.
+
+    The vertical entropy is the Shannon entropy of the bin fractions divided by
+    ``log(number of bins)``, so it lies between 0 (all points in one bin) and 1 (points
+    spread evenly over all bins). It depends on the bin edges, so it is only comparable
+    between point clouds binned with the same edges.
+
+    :param z: Array of heights
+    :type z: sequence or np.ndarray
+    :param bin_edges: Monotonically increasing bin edges, at least two
+    :type bin_edges: Sequence[float] | np.ndarray
+
+    :return: Dictionary of height bin metrics
+    :rtype: dict
+    """
+    z = np.asarray(z, dtype=float)
+    bin_edges = np.asarray(bin_edges, dtype=float)
+    if bin_edges.ndim != 1 or bin_edges.shape[0] < 2:
+        raise ValueError("bin_edges must be a 1D sequence of at least two edges")
+    if np.any(np.diff(bin_edges) <= 0):
+        raise ValueError("bin_edges must be strictly increasing")
+
+    counts, _ = np.histogram(z[~np.isnan(z)], bins=bin_edges)
+    total_points = int(z.shape[0])
+    binned_points = int(counts.sum())
+    n_bins = counts.shape[0]
+
+    if binned_points > 0:
+        fractions = counts / binned_points
+    else:
+        fractions = np.full(n_bins, np.nan)
+
+    if binned_points > 0 and n_bins > 1:
+        p = fractions[fractions > 0]
+        entropy = float(-np.sum(p * np.log(p)) / np.log(n_bins))
+    else:
+        entropy = np.nan
+
+    metrics: dict[str, float] = {
+        "total points": total_points,
+        "number of points outside height bins": total_points - binned_points,
+    }
+    for lower, upper, count, fraction in zip(
+        bin_edges[:-1], bin_edges[1:], counts, fractions
+    ):
+        label = f"{lower:g} to {upper:g}"
+        metrics[f"number of points in height bin {label}"] = int(count)
+        metrics[f"fraction of points in height bin {label}"] = fraction
+    metrics["vertical entropy (normalized)"] = entropy
+    return metrics
