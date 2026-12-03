@@ -429,15 +429,19 @@ class _ScopedTabs(Tabs):
     including the contents of nested tabs, so a nested tab is empty after the outer tab is
     switched. Here, the script only switches the direct children of these tabs. The HTML
     classes are the same as for :class:`Tabs`, so the styling is unchanged.
+
+    The ids of the tabs and their panels are allocated by the report, as in :class:`Tabs`
+    of numerous-html-report-generator 1.8 (``Tabs._ensure_ids``).
     """
 
     def _as_html(self, report: ReportInterface) -> str:
+        self._ensure_ids(report)
         root_id = f"tabs_{self.id}"
         function_name = f"openTab_{self.id}"
         buttons = []
         divs = []
         for label, content in self.tabs.items():
-            tab_id = f"tab_{next(self._unique_tab_id)}"
+            tab_id = f"tab_{self._panel_ids[label]}"
             html = content._as_html(report) if isinstance(content, Block) else content
             buttons.append(
                 f'<button class="tablinks" '

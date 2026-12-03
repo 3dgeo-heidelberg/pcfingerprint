@@ -484,7 +484,20 @@ def test_summary_stats_table_without_reference():
 
 
 class _FakeReport:
-    table_number = 0
+    """The parts of a report that tabs and tables use when rendered."""
+
+    def __init__(self):
+        self.table_number = 0
+        self._next_tabs_id = 0
+        self._next_tab_panel_id = 0
+
+    def _allocate_tabs_id(self):
+        self._next_tabs_id += 1
+        return self._next_tabs_id - 1
+
+    def _allocate_tab_panel_id(self):
+        self._next_tab_panel_id += 1
+        return self._next_tab_panel_id - 1
 
 
 def test_scoped_tabs_only_switch_their_own_children():

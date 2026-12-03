@@ -28,7 +28,7 @@ dependencies = [
     "plotly",
     "pandas",
     "jinja2",
-    "numerous-html-report-generator",
+    "numerous-html-report-generator >= 1.8.0, < 1.9",
     "pgeof",
     "py4dgeo >= 1.2.1"
 ]
