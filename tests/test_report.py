@@ -4,8 +4,12 @@ from numerous.html_report_generator import DataFrameTable
 
 import pcfingerprint
 from pcfingerprint.report import (
+    DEVIATION_HIGHLIGHT_NOTE,
     DEVIATION_NOTE,
     Metric,
+    _closest_and_farthest,
+    _deviation,
+    _deviation_colour,
     _deviations_table,
     _format_deviation,
     _metrics_content,
@@ -418,7 +422,7 @@ def test_deviations_table():
     assert list(rows["Reference"]) == ["1,000", "50.000%", "2.0000"]
     assert list(rows["Comparison 1"]) == ["+500 (+50.00%)", "-25.000 pp", "-0.5000"]
     assert list(rows["Comparison 2"]) == ["+0 (+0.00%)", "+0.000 pp", "+0.0000"]
-    assert table.caption.notes == [DEVIATION_NOTE]
+    assert table.caption.notes == [DEVIATION_NOTE, DEVIATION_HIGHLIGHT_NOTE]
 
 
 def test_deviations_table_missing_kind_raises():
@@ -454,9 +458,14 @@ def test_summary_stats_content_with_reference():
     assert isinstance(content, _ScopedTabs)
     deviations = content.tabs["Deviations"].table_df.set_index("Statistics")
     # z of the comparison is twice the reference z (0 to 100)
-    assert deviations.loc["mean", "Comparison 1"] == "+50.0000"
+    # locations also in reference standard deviations (std of 0..100 is 29.15)
+    sigma = 50 / np.std(np.arange(101))
+    assert deviations.loc["mean", "Comparison 1"] == f"+50.0000 (+{sigma:.2f} σ)"
     assert deviations.loc["std dev", "Comparison 1"].endswith("(+100.00%)")
-    assert deviations.loc["p50", "Comparison 1"] == "+50.0000"
+    assert deviations.loc["p50", "Comparison 1"] == f"+50.0000 (+{sigma:.2f} σ)"
+    # spreads and unit-free statistics are not standardized
+    assert "σ" not in deviations.loc["std dev", "Comparison 1"]
+    assert "σ" not in deviations.loc["cov", "Comparison 1"]
 
 
 def test_summary_stats_content_without_reference():
@@ -508,3 +517,108 @@ def test_report_metric_tables_have_deviation_tabs(tmp_path, pc_pair_with_coords)
     assert ">Deviations</button>" in html
     assert "Height Distribution Metrics: " in html
     assert "deviations from the reference" in html
+
+
+@pytest.mark.parametrize(
+    "reference,compare,std,expected",
+    [
+        (10.0, 10.4, 2.0, "+0.4000 (+0.20 σ)"),
+        (10.0, 9.0, 0.5, "-1.0000 (-2.00 σ)"),
+        (5, 3, 4.0, "-2 (-0.50 σ)"),
+        # no standardization without a usable std
+        (10.0, 10.4, 0.0, "+0.4000"),
+        (10.0, 10.4, np.nan, "+0.4000"),
+        (10.0, 10.4, None, "+0.4000"),
+    ],
+)
+def test_format_deviation_location_standardized(reference, compare, std, expected):
+    assert _format_deviation(reference, compare, MetricKind.LOCATION, std) == expected
+
+
+@pytest.mark.parametrize("kind", [MetricKind.SCALE, MetricKind.UNITLESS])
+def test_format_deviation_std_only_for_locations(kind):
+    assert "σ" not in _format_deviation(1.0, 2.0, kind, reference_std=1.0)
+
+
+@pytest.mark.parametrize(
+    "deviations,closest,farthest",
+    [
+        ([0.1, -0.5, 0.3], {0}, {1}),
+        ([-0.2, 0.2, 1.0], {0, 1}, {2}),  # ties are all marked
+        ([0.4, None, -0.1], {2}, {0}),  # missing deviations are ignored
+        ([0.3, 0.3], set(), set()),  # all equal: nothing marked
+        ([0.3], set(), set()),  # one comparison: nothing marked
+        ([0.3, None], set(), set()),
+    ],
+)
+def test_closest_and_farthest(deviations, closest, farthest):
+    assert _closest_and_farthest(deviations) == (closest, farthest)
+
+
+def test_deviation_colour_direction_and_strength():
+    below = _deviation_colour(
+        _deviation(0.5, 0.45, MetricKind.FRACTION), MetricKind.FRACTION
+    )
+    above = _deviation_colour(
+        _deviation(0.5, 0.6, MetricKind.FRACTION), MetricKind.FRACTION
+    )
+    # 5 pp below: full colour (opacity 0.6) in blue; 10 pp above: capped, in orange
+    assert below == "rgba(33, 102, 172, 0.600)"
+    assert above == "rgba(230, 97, 1, 0.600)"
+    # 10 % relative deviation of a count: 0.4 of the full colour
+    half = _deviation_colour(_deviation(100, 110, MetricKind.COUNT), MetricKind.COUNT)
+    assert half == "rgba(230, 97, 1, 0.240)"
+
+
+@pytest.mark.parametrize(
+    "deviation,kind",
+    [
+        (_deviation(1.0, 1.0, MetricKind.SCALE), MetricKind.SCALE),  # no deviation
+        (_deviation(0, 5, MetricKind.COUNT), MetricKind.COUNT),  # reference 0
+        (_deviation(1.0, 2.0, MetricKind.LOCATION), MetricKind.LOCATION),  # no std
+        (_deviation(np.nan, 2.0, MetricKind.SCALE), MetricKind.SCALE),  # missing
+    ],
+)
+def test_deviation_colour_none(deviation, kind):
+    assert _deviation_colour(deviation, kind) is None
+
+
+def test_deviations_table_highlights_closest_and_farthest():
+    table = _deviations_table(
+        {"mean": 2.0, "total points": 100},
+        [
+            {"mean": 2.5, "total points": 100},
+            {"mean": 1.9, "total points": 100},
+            {"mean": 3.0, "total points": 100},
+        ],
+        {"mean": MetricKind.LOCATION, "total points": MetricKind.COUNT},
+        caption="c",
+        reference_std=1.0,
+    )
+    # the style frame holds only CSS, so index it by the labels of the table
+    styles = table.cell_styles.set_axis(table.table_df["Metrics"], axis=0)
+    assert "font-weight: bold" in styles.loc["mean", "Comparison 2"]
+    assert "text-decoration: underline" in styles.loc["mean", "Comparison 3"]
+    middle = styles.loc["mean", "Comparison 1"]
+    assert "bold" not in middle and "underline" not in middle
+    # 0.5 σ above the reference: half of the full colour, in orange
+    assert "background-color: rgba(230, 97, 1, 0.300)" in middle
+    # no deviation at all: no colour and no marks
+    assert set(styles.loc["total points"]) == {""}
+    # the reference and label columns are never styled
+    assert set(styles["Reference"]) == {""}
+
+
+def test_deviations_table_html_keeps_table_class_and_cell_styles():
+    table = _deviations_table(
+        {"mean": 2.0},
+        [{"mean": 2.5}, {"mean": 1.0}],
+        {"mean": MetricKind.LOCATION},
+        caption="c",
+        reference_std=1.0,
+    )
+    html = table.as_html_figure_content()
+    assert 'class="dataframe"' in html
+    assert "font-weight: bold" in html
+    assert "text-decoration: underline" in html
+    assert "+0.5000 (+0.50 σ)" in html

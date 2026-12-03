@@ -517,9 +517,40 @@ def _metrics_table(
 DEVIATION_NOTE = (
     "Deviations are comparison minus reference; the reference column shows the "
     "reference values. Counts and spreads: absolute deviation (relative deviation in %). "
-    "Fractions: deviation in percentage points (pp). Other metrics: absolute deviation. "
-    "n/a: value missing, or relative deviation with a reference of 0."
+    "Fractions: deviation in percentage points (pp). Locations: absolute deviation "
+    "(in reference standard deviations, σ, where available). Other metrics: absolute "
+    "deviation. n/a: value missing, or relative deviation with a reference of 0."
 )
+
+DEVIATION_HIGHLIGHT_NOTE = (
+    "Colours: blue = below the reference, orange = above; the stronger the colour, the "
+    "larger the deviation (full colour at 25 % for counts and spreads, 5 pp for fractions, "
+    "1 σ for locations, 0.1 for bounded indices, 0.5 for other unit-free statistics; "
+    "locations without σ are not coloured). Bold: comparison closest to the reference "
+    "in the row; underlined: farthest from it."
+)
+
+
+class _StyledDataFrameTable(DataFrameTable):
+    """A :class:`DataFrameTable` with a CSS style for each cell.
+
+    ``cell_styles`` has the same shape, index and columns as ``table_df``; each entry is a
+    CSS declaration string (empty for no style). The table keeps the HTML class
+    "dataframe" and the border of :meth:`pandas.DataFrame.to_html`, so it is styled like the
+    other tables of the report.
+    """
+
+    def __init__(self, table_df: pd.DataFrame, cell_styles: pd.DataFrame, **kwargs):
+        super().__init__(table_df, **kwargs)
+        self.cell_styles = cell_styles
+
+    def as_html_figure_content(self):
+        styler = (
+            self.table_df.style.apply(lambda _: self.cell_styles, axis=None)
+            .hide(axis="index")
+            .set_table_attributes('border="1" class="dataframe"')
+        )
+        return styler.to_html()
 
 
 def _deviations_table(
@@ -528,12 +559,16 @@ def _deviations_table(
     kinds: dict[str, MetricKind],
     caption: str,
     label_column: str = "Metrics",
-) -> DataFrameTable:
+    reference_std: float | None = None,
+) -> _StyledDataFrameTable:
     """Build a table of the deviations of each comparison point cloud from the reference.
 
     Same layout as :func:`_metrics_table`. The reference column keeps the formatted
     reference values; each comparison column shows ``comparison - reference`` in the form
-    that fits the kind of the metric (see :func:`_format_deviation`).
+    that fits the kind of the metric (see :func:`_deviation`). The deviation cells are
+    coloured by the direction and size of the deviation (see :func:`_deviation_colour`).
+    With at least two comparisons, the comparison closest to the reference in each row is
+    shown in bold and the farthest underlined (see :func:`_closest_and_farthest`).
 
     :param metrics_reference: Metrics of the reference point cloud
     :type metrics_reference: dict
@@ -545,12 +580,29 @@ def _deviations_table(
     :type caption: str
     :param label_column: Header of the column holding the metric names
     :type label_column: str
+    :param reference_std: Standard deviation of the reference data, used to standardize
+        the deviations of location metrics. None (default) does not standardize them.
+    :type reference_std: float | None
 
     :return: Formatted table
-    :rtype: DataFrameTable
+    :rtype: _StyledDataFrameTable
     """
     keys = list(metrics_reference.keys())
     _check_kinds(keys, kinds)
+    compare_columns = [f"Comparison {i + 1}" for i in range(len(metrics_compare))]
+    texts = {}
+    styles = {}
+    for k in keys:
+        deviations = [
+            _deviation(metrics_reference[k], s_metrics[k], kinds[k], reference_std)
+            for s_metrics in metrics_compare
+        ]
+        closest, farthest = _closest_and_farthest([d.absolute for d in deviations])
+        texts[k] = [d.text for d in deviations]
+        styles[k] = [
+            _deviation_style(d, kinds[k], i in closest, i in farthest)
+            for i, d in enumerate(deviations)
+        ]
     df = pd.DataFrame(
         {
             label_column: keys,
@@ -559,12 +611,16 @@ def _deviations_table(
             ],
         }
     )
-    for i, s_metrics in enumerate(metrics_compare):
-        df[f"Comparison {i + 1}"] = [
-            _format_deviation(metrics_reference[k], s_metrics[k], kinds[k])
-            for k in keys
-        ]
-    return DataFrameTable(df, caption=caption, notes=[DEVIATION_NOTE])
+    cell_styles = pd.DataFrame({label_column: [""] * len(keys), "Reference": ""})
+    for i, column in enumerate(compare_columns):
+        df[column] = [texts[k][i] for k in keys]
+        cell_styles[column] = [styles[k][i] for k in keys]
+    return _StyledDataFrameTable(
+        df,
+        cell_styles,
+        caption=caption,
+        notes=[DEVIATION_NOTE, DEVIATION_HIGHLIGHT_NOTE],
+    )
 
 
 def _metrics_content(
@@ -573,12 +629,13 @@ def _metrics_content(
     kinds: dict[str, MetricKind],
     caption: str,
     label_column: str = "Metrics",
+    reference_std: float | None = None,
 ) -> DataFrameTable | _ScopedTabs:
     """Build the report content for a table of scalar metrics.
 
     With a reference, this is a pair of tabs: "Absolute" (:func:`_metrics_table`) and
-    "Deviations" (:func:`_deviations_table`). Without a reference, there is nothing to
-    compare to, and only the absolute table is returned.
+    "Deviations" (:func:`_deviations_table`, which uses ``reference_std``). Without a
+    reference, there is nothing to compare to, and only the absolute table is returned.
     """
     absolute = _metrics_table(
         metrics_reference, metrics_compare, kinds, caption, label_column
@@ -591,6 +648,7 @@ def _metrics_content(
         kinds,
         f"{caption}: deviations from the reference",
         label_column,
+        reference_std=reference_std,
     )
     tabs = _ScopedTabs()
     tabs.add_tabs({"Absolute": absolute, "Deviations": deviations})
@@ -670,20 +728,39 @@ def _is_missing(value) -> bool:
 _RELATIVE_ZERO_TOLERANCE = 1e-12
 
 
-def _format_deviation(reference, compare, kind: MetricKind) -> str:
-    """Format the deviation ``compare - reference`` of a metric, in the form that fits its kind.
+@dataclass
+class _Deviation:
+    """Deviation ``compare - reference`` of one metric for one comparison point cloud."""
+
+    text: str
+    """Formatted deviation, see :func:`_deviation`"""
+    absolute: float | None = None
+    """``compare - reference`` in the unit of the metric; None if a value is missing"""
+    size: float | None = None
+    """Unit-free size of the deviation for the colour scale (relative deviation, pp, σ, ...);
+    None for no colour"""
+
+
+def _deviation(
+    reference, compare, kind: MetricKind, reference_std: float | None = None
+) -> _Deviation:
+    """Compute and format the deviation ``compare - reference`` of a metric by its kind.
 
     - ``COUNT`` and ``SCALE``: absolute and relative deviation, e.g. "+1,234 (+5.20%)".
       The relative deviation is "n/a" if the reference is 0 (up to
-      ``_RELATIVE_ZERO_TOLERANCE``).
-    - ``FRACTION``: deviation in percentage points, e.g. "-1.250 pp".
-    - ``LOCATION``, ``BOUNDED_INDEX``, ``UNITLESS``: absolute deviation, e.g. "+0.4000".
+      ``_RELATIVE_ZERO_TOLERANCE``). Colour size: |relative deviation|.
+    - ``FRACTION``: deviation in percentage points, e.g. "-1.250 pp". Colour size: |pp|.
+    - ``LOCATION``: absolute deviation, and the deviation in reference standard deviations
+      if ``reference_std`` is given and above 0, e.g. "+0.4000 (+0.12 σ)". Colour size:
+      |deviation in σ|; no colour without σ.
+    - ``BOUNDED_INDEX`` and ``UNITLESS``: absolute deviation, e.g. "+0.4000". Colour
+      size: |deviation|.
 
     Integer deviations (of integer values) are shown without decimal places, as in
-    :func:`_format_by_kind`. If either value is missing, the result is "n/a".
+    :func:`_format_by_kind`. If either value is missing, the text is "n/a".
     """
     if _is_missing(reference) or _is_missing(compare):
-        return "n/a"
+        return _Deviation("n/a")
     # Python ints: numpy unsigned integers (e.g. uint16 intensity) would wrap around below 0
     if _is_integer(reference):
         reference = int(reference)
@@ -691,20 +768,108 @@ def _format_deviation(reference, compare, kind: MetricKind) -> str:
         compare = int(compare)
     deviation = compare - reference
     if kind is MetricKind.FRACTION:
-        return f"{deviation * 100:+.3f} pp"
+        return _Deviation(f"{deviation * 100:+.3f} pp", deviation, abs(deviation) * 100)
     if _is_integer(deviation):
         absolute = f"{deviation:+,}"
     elif kind is MetricKind.COUNT:
         absolute = f"{deviation:+,.0f}"
     else:
         absolute = f"{deviation:+.4f}"
-    if kind not in (MetricKind.COUNT, MetricKind.SCALE):
-        return absolute
-    if abs(reference) <= _RELATIVE_ZERO_TOLERANCE:
-        relative = "n/a"
-    else:
-        relative = f"{deviation / abs(reference):+.2%}"
-    return f"{absolute} ({relative})"
+
+    if kind in (MetricKind.COUNT, MetricKind.SCALE):
+        if abs(reference) <= _RELATIVE_ZERO_TOLERANCE:
+            return _Deviation(f"{absolute} (n/a)", deviation)
+        relative = deviation / abs(reference)
+        return _Deviation(f"{absolute} ({relative:+.2%})", deviation, abs(relative))
+    if kind is MetricKind.LOCATION:
+        if (
+            reference_std is None
+            or _is_missing(reference_std)
+            or reference_std <= _RELATIVE_ZERO_TOLERANCE
+        ):
+            return _Deviation(absolute, deviation)
+        standardized = deviation / reference_std
+        return _Deviation(
+            f"{absolute} ({standardized:+.2f} σ)", deviation, abs(standardized)
+        )
+    return _Deviation(absolute, deviation, abs(deviation))
+
+
+def _format_deviation(
+    reference, compare, kind: MetricKind, reference_std: float | None = None
+) -> str:
+    """Format the deviation ``compare - reference`` of a metric by its kind (see :func:`_deviation`)."""
+    return _deviation(reference, compare, kind, reference_std).text
+
+
+def _closest_and_farthest(
+    deviations: list[float | None],
+) -> tuple[set[int], set[int]]:
+    """Find the comparisons closest to and farthest from the reference.
+
+    Compares the absolute values of the deviations of one metric (all in the same unit).
+    Missing deviations (None) are ignored. Ties are all marked. Nothing is marked with
+    fewer than two deviations, or if all deviations are equally large.
+
+    :return: Indices of the closest and of the farthest comparisons
+    """
+    sizes = {i: abs(d) for i, d in enumerate(deviations) if d is not None}
+    if len(sizes) < 2:
+        return set(), set()
+    smallest = min(sizes.values())
+    largest = max(sizes.values())
+    if smallest == largest:
+        return set(), set()
+    closest = {i for i, size in sizes.items() if size == smallest}
+    farthest = {i for i, size in sizes.items() if size == largest}
+    return closest, farthest
+
+
+# deviation size (see _Deviation.size) at which a cell gets the full colour, per kind
+_FULL_COLOUR_AT = {
+    MetricKind.COUNT: 0.25,  # relative deviation
+    MetricKind.SCALE: 0.25,  # relative deviation
+    MetricKind.FRACTION: 5.0,  # percentage points
+    MetricKind.LOCATION: 1.0,  # reference standard deviations
+    MetricKind.BOUNDED_INDEX: 0.1,
+    MetricKind.UNITLESS: 0.5,
+}
+
+
+def _deviation_style(
+    deviation: _Deviation, kind: MetricKind, closest: bool, farthest: bool
+) -> str:
+    """CSS declarations for a deviation cell: background colour (see
+    :func:`_deviation_colour`), bold if closest to the reference, underlined if farthest."""
+    declarations = []
+    colour = _deviation_colour(deviation, kind)
+    if colour is not None:
+        declarations.append(f"background-color: {colour}")
+    if closest:
+        declarations.append("font-weight: bold")
+    if farthest:
+        declarations.append("text-decoration: underline")
+    return "; ".join(declarations)
+
+
+# diverging colours (colour-blind safe): below and above the reference
+_COLOUR_BELOW = (33, 102, 172)
+_COLOUR_ABOVE = (230, 97, 1)
+# opacity of the full colour; lower keeps the text readable
+_MAX_COLOUR_OPACITY = 0.6
+
+
+def _deviation_colour(deviation: _Deviation, kind: MetricKind) -> str | None:
+    """CSS background colour for a deviation, or None for no colour.
+
+    The hue gives the direction (blue below the reference, orange above), the opacity the
+    size, growing linearly up to the full colour at ``_FULL_COLOUR_AT[kind]``.
+    """
+    if deviation.size is None or deviation.absolute is None or deviation.absolute == 0:
+        return None
+    strength = min(deviation.size / _FULL_COLOUR_AT[kind], 1.0)
+    r, g, b = _COLOUR_BELOW if deviation.absolute < 0 else _COLOUR_ABOVE
+    return f"rgba({r}, {g}, {b}, {strength * _MAX_COLOUR_OPACITY:.3f})"
 
 
 def _summary_stats(
@@ -773,12 +938,17 @@ def _summary_stats_content(metric: Metric, percentiles: Sequence[float] | None =
     """Build the summary-statistics content for a metric: "Absolute" and "Deviations" tabs
     with a reference, only the absolute table without (see :func:`_metrics_content`)."""
     stats_reference, stats_compares, kinds = _summary_stats(metric, percentiles)
+    # locations are standardized by the standard deviation of the reference data
+    reference_std = (
+        stats_reference.get("std dev") if stats_reference is not None else None
+    )
     return _metrics_content(
         stats_reference,
         stats_compares,
         kinds,
         caption=f"Summary statistics for {metric.display_name}",
         label_column="Statistics",
+        reference_std=reference_std,
     )
 
 
