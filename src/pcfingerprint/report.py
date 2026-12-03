@@ -409,6 +409,59 @@ def _distance_metrics(
     return metrics
 
 
+def _metrics_table(
+    metrics_reference: dict,
+    metrics_compare: list[dict],
+    caption: str,
+    label_column: str = "Metrics",
+) -> DataFrameTable:
+    """Build a table of scalar metrics with one column per point cloud.
+
+    Rows are taken from the keys of ``metrics_reference``. Values are formatted
+    by key name: keys containing "fraction" as percentages, keys containing
+    "number" (or equal to "total points") as integers with thousand separators.
+    Other values are left as they are.
+
+    :param metrics_reference: Metrics of the reference point cloud
+    :type metrics_reference: dict
+    :param metrics_compare: Metrics of each comparison point cloud, same keys as the reference
+    :type metrics_compare: list[dict]
+    :param caption: Table caption
+    :type caption: str
+    :param label_column: Header of the column holding the metric names
+    :type label_column: str
+
+    :return: Formatted table
+    :rtype: DataFrameTable
+    """
+    keys = list(metrics_reference.keys())
+    df = pd.DataFrame(
+        {
+            label_column: keys,
+            "Reference": [metrics_reference[k] for k in keys],
+        }
+    )
+    df["Reference"] = df["Reference"].astype(object)
+    # add a column for each comparison pc
+    for i, s_metrics in enumerate(metrics_compare):
+        df[f"Comparison {i + 1}"] = [s_metrics[k] for k in keys]
+        df[f"Comparison {i + 1}"] = df[f"Comparison {i + 1}"].astype(object)
+    # row formatting
+    value_columns = df.columns != label_column
+    for k in keys:
+        rows = df[label_column] == k
+        if "fraction" in k:
+            df.loc[rows, value_columns] = df.loc[rows, value_columns].map(
+                lambda x: f"{x:.3%}"
+            )
+        elif "number" in k or k == "total points":
+            # as integer with comma as thousand separator
+            df.loc[rows, value_columns] = df.loc[rows, value_columns].map(
+                lambda x: f"{int(x):,}"
+            )
+    return DataFrameTable(df, caption=caption)
+
+
 def _summary_stats_table(metric: Metric):
     """Build a summary-statistics table for a metric's reference (if any) and compare series."""
     from pcfingerprint import stats
@@ -905,31 +958,12 @@ def generate_report(
             for compare_pc in compare_pcs
         ]
 
-        # create a pandas dataframe from this
-        keys = metrics_reference.keys()
-        df = pd.DataFrame(
-            {
-                "Metrics": keys,
-                "Reference": [metrics_reference[k] for k in keys],
-            }
+        table = _metrics_table(
+            metrics_reference,
+            metrics_compare,
+            caption="Class Distribution Metrics",
+            label_column="Metrics",
         )
-        df["Reference"] = df["Reference"].astype(object)
-        # add a column for each comparison pc
-        for i, s_metrics in enumerate(metrics_compare):
-            df[f"Comparison {i + 1}"] = [s_metrics[k] for k in keys]
-            df[f"Comparison {i + 1}"] = df[f"Comparison {i + 1}"].astype(object)
-        # row formatting
-        for k in keys:
-            if "fraction" in k:
-                df.loc[df["Metrics"] == k, df.columns != "Metrics"] = df.loc[
-                    df["Metrics"] == k, df.columns != "Metrics"
-                ].map(lambda x: f"{x:.3%}")
-            elif "number" in k or k == "total points":
-                # as integer with comma as thousand separator
-                df.loc[df["Metrics"] == k, df.columns != "Metrics"] = df.loc[
-                    df["Metrics"] == k, df.columns != "Metrics"
-                ].map(lambda x: f"{int(x):,}")
-        table = DataFrameTable(df, caption="Class Distribution Metrics")
 
         section.add_content({"class_distribution_table": table})
         block_content["section_class_distribution_metrics"] = section
@@ -1066,31 +1100,12 @@ def generate_report(
             for compare_pc in compare_pcs
         ]
 
-        # create a pandas dataframe from this
-        keys = metrics_reference.keys()
-        df = pd.DataFrame(
-            {
-                "Statistics": keys,
-                "Reference": [metrics_reference[k] for k in keys],
-            }
+        table = _metrics_table(
+            metrics_reference,
+            metrics_compare,
+            caption="Return Number Metrics",
+            label_column="Statistics",
         )
-        df["Reference"] = df["Reference"].astype(object)
-        # add a column for each comparison pc
-        for i, s_metrics in enumerate(metrics_compare):
-            df[f"Comparison {i + 1}"] = [s_metrics[k] for k in keys]
-            df[f"Comparison {i + 1}"] = df[f"Comparison {i + 1}"].astype(object)
-        # row formatting
-        for k in keys:
-            if "fraction" in k:
-                df.loc[df["Statistics"] == k, df.columns != "Statistics"] = df.loc[
-                    df["Statistics"] == k, df.columns != "Statistics"
-                ].map(lambda x: f"{x:.3%}")
-            elif "number" in k:
-                # as integer with comma as thousand separator
-                df.loc[df["Statistics"] == k, df.columns != "Statistics"] = df.loc[
-                    df["Statistics"] == k, df.columns != "Statistics"
-                ].map(lambda x: f"{int(x):,}")
-        table = DataFrameTable(df, caption="Return Number Metrics")
 
         section.add_content({"return_number_table": table})
         block_content["section_return_number_metrics"] = section
