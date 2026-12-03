@@ -721,6 +721,11 @@ class PointCloudPair:
         height_bin_start: float | None = None,
         visualizations: list[str] | None = None,
         vis_backend: str = "matplotlib",
+        transect_attributes: list[str] | None = None,
+        transect_axis: str = "x",
+        transect_width: float = 1.0,
+        transect_position: float | Sequence[float] | None = None,
+        transect_n_positions: int = 1,
         preview: bool = True,
     ) -> None:
         """
@@ -749,10 +754,20 @@ class PointCloudPair:
         :type height_bin_width: float
         :param height_bin_start: First height bin edge. If None (default), the bins are centred on multiples of the bin width (e.g. -0.5 to 0.5, 0.5 to 1.5, ... for a width of 1), starting with the bin that contains the minimum z. This keeps a flat ground at a round height such as z = 0 inside one bin. Set it for terrain at a non-round height, e.g. ``ground_z - height_bin_width / 2``. Points below a given start are counted as outside the height bins.
         :type height_bin_start: float | None
-        :param visualizations: Visualization types to include: "histogram", "histogram_overlay", "histogram_per_class", "3d_scatter" and "3d_scatter_distances". If None, ["histogram_overlay"] is used.
+        :param visualizations: Visualization types to include: "histogram", "histogram_overlay", "histogram_per_class", "3d_scatter", "3d_scatter_distances" and "transect". If None, ["histogram_overlay"] is used.
         :type visualizations: list[str] | None
         :param vis_backend: Visualization backend, "matplotlib" or "plotly". Default is "matplotlib".
         :type vis_backend: str
+        :param transect_attributes: Attributes to colour the transect by, one tab each (expanded like ``attribute_list``). "classification" is shown with one colour per class. If None, the attributes of ``attribute_list`` are used. Only used with the "transect" visualization. Default is None.
+        :type transect_attributes: list[str] | None
+        :param transect_axis: Axis the transect runs along, "x" or "y"; it is the horizontal axis of the 2D plot. The slice is thin along the other horizontal axis. Default is "x".
+        :type transect_axis: str
+        :param transect_width: Total width (thickness) of the transect slice, in the units of the coordinates. All points within ``transect_width / 2`` of the transect centre are shown. Default is 1.0.
+        :type transect_width: float
+        :param transect_position: Centre of the slice along the axis across the transect, e.g. the y coordinate for ``transect_axis="x"``. A sequence of centres gives several transects to switch between: a slider in the plotly figure, a dropdown for matplotlib. If None (default), ``transect_n_positions`` evenly spaced positions are used.
+        :type transect_position: float | Sequence[float] | None
+        :param transect_n_positions: Number of evenly spaced transect positions if ``transect_position`` is None: the extent of all point clouds across the transect is split into this many strips of equal width, with one transect through the centre of each. 1 (default) gives one transect through the centre; an odd number always includes the centre, which is shown first.
+        :type transect_n_positions: int
         :param preview: Whether to start a local web server and open the report in a browser. Default is True.
         :type preview: bool
 
@@ -795,6 +810,11 @@ class PointCloudPair:
         else:
             expanded_distance_list = None
 
+        if transect_attributes is not None:
+            transect_attributes = self._expand_attribute_names(
+                compare, transect_attributes
+            )
+
         generate_report(
             self.reference,
             compare,
@@ -812,6 +832,11 @@ class PointCloudPair:
             class_mapping=self.class_mapping,
             visualizations=visualizations,
             vis_backend=vis_backend,
+            transect_attributes=transect_attributes,
+            transect_axis=transect_axis,
+            transect_width=transect_width,
+            transect_position=transect_position,
+            transect_n_positions=transect_n_positions,
             preview=preview,
         )
 

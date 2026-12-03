@@ -5,17 +5,22 @@ Module for visualisations on comparisons between point clouds.
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 
 import matplotlib.pyplot as plt
 import numpy as np
 
 import pcfingerprint
 from pcfingerprint.vis_common import (
+    TransectData,
     plot_grid_layout,
     prepare_attribute_data,
     prepare_distance_scatter_comp_data,
     prepare_distance_scatter_ref_data,
     prepare_histogram_data_per_class,
+    prepare_transects,
+    transect_extent,
+    transect_layout,
     vertical_profile_steps,
 )
 
@@ -537,6 +542,180 @@ def plot_histogram_per_class(
         figs.append(fig)
 
     return figs, classes
+
+
+def _draw_transect(
+    data: TransectData, layout: tuple[int, int, float], extent, attribute: str
+):
+    """Draw one transect position as a figure with one panel per point cloud.
+
+    :param layout: ``(nrows, ncols, aspect)`` from :func:`vis_common.transect_layout`
+    :param extent: ``(h_min, h_max, z_min, z_max)`` used as axis limits, or None
+    """
+    titles = ["Reference Point Cloud"] + [
+        f"Comparison Point Cloud {i + 1}" for i in range(len(data.horizontal) - 1)
+    ]
+    nrows, ncols, aspect = layout
+    # size the panels close to the data aspect, so that little space is left empty
+    if ncols == 1:
+        fig_width = 12.0
+        panel_height = float(np.clip(10 * aspect, 1.2, 4.0))
+        figsize = (fig_width, 1.0 + (panel_height + 0.6) * nrows)
+    else:
+        panel_height = 7.0
+        panel_width = float(np.clip(panel_height / aspect, 1.8, 14.0 / ncols))
+        figsize = ((panel_width + 0.6) * ncols + 2.0, panel_height + 1.4)
+    fig, axs = plt.subplots(
+        nrows,
+        ncols,
+        sharex=True,
+        sharey=True,
+        squeeze=False,
+        figsize=figsize,
+        layout="constrained",
+    )
+    axs = axs.ravel()
+
+    class_values, class_colors = data.class_values, data.class_colors
+    mappable = None
+    for ax, title, h, z, values in zip(
+        axs, titles, data.horizontal, data.z, data.values
+    ):
+        if class_values is not None and class_colors is not None:
+            color_index = np.searchsorted(class_values, values)
+            colors = np.asarray(class_colors, dtype=object)[color_index]
+            ax.scatter(h, z, c=list(colors), s=1, linewidths=0)
+        else:
+            sc = ax.scatter(
+                h,
+                z,
+                c=values,
+                cmap="viridis",
+                vmin=data.vmin,
+                vmax=data.vmax,
+                s=1,
+                linewidths=0,
+            )
+            if values.size:
+                mappable = sc
+        ax.set_title(title)
+        ax.set_aspect("equal")
+        ax.set_axisbelow(True)
+    if extent is not None:
+        h_min, h_max, z_min, z_max = extent
+        h_pad = 0.02 * max(h_max - h_min, 1e-9)
+        z_pad = 0.03 * max(z_max - z_min, 1e-9)
+        # shared axes: setting the limits once applies them to all panels
+        axs[0].set_xlim(h_min - h_pad, h_max + h_pad)
+        axs[0].set_ylim(z_min - z_pad, z_max + z_pad)
+    # label only the outer axes
+    for ax in axs[::ncols]:
+        ax.set_ylabel("z")
+    for ax in axs[-ncols:]:
+        ax.set_xlabel(data.axis)
+
+    if class_values is not None and class_colors is not None:
+        handles = [
+            plt.Line2D([], [], ls="", marker="o", color=color, label=str(value))
+            for value, color in zip(class_values, class_colors)
+        ]
+        if handles:
+            fig.legend(handles=handles, title=attribute, loc="outside right center")
+    elif data.vmin is not None:
+        if mappable is None:
+            # no points at this position: still show the shared colour scale
+            mappable = plt.cm.ScalarMappable(
+                norm=plt.Normalize(data.vmin, data.vmax), cmap="viridis"
+            )
+        fig.colorbar(mappable, ax=axs, label=attribute, location="right")
+
+    fig.suptitle(
+        f"Transect along {data.axis} at {data.across_axis} = {data.position:.2f} "
+        f"(width {data.width:g})"
+    )
+    return fig
+
+
+def plot_transects(
+    reference_pc,
+    compare_pcs: list,
+    attribute: str = "z",
+    axis: str = "x",
+    width: float = 1.0,
+    positions: Sequence[float] | None = None,
+    max_n_points: int = 100_000,
+) -> list:
+    """
+    Plot vertical slices (transects) at several positions, one figure per position.
+
+    All figures share the panel layout, axis limits and colour scale, so that they can be
+    compared by flicking through them. See :func:`plot_transect` for one figure.
+
+    :param positions: Centres of the slices across the transect. If None, one slice at the
+        centre of the combined extent of all point clouds.
+    :type positions: Sequence[float] | None
+    :return: One matplotlib figure per position, in the order of ``positions``.
+    :rtype: list[matplotlib.figure.Figure]
+
+    The other parameters are as in :func:`plot_transect`.
+    """
+    datas = prepare_transects(
+        reference_pc,
+        compare_pcs,
+        attribute=attribute,
+        axis=axis,
+        width=width,
+        positions=positions,
+        max_n_points=max_n_points,
+    )
+    layout = transect_layout(datas)
+    extent = transect_extent(datas)
+    return [_draw_transect(data, layout, extent, attribute) for data in datas]
+
+
+def plot_transect(
+    reference_pc,
+    compare_pcs: list,
+    attribute: str = "z",
+    axis: str = "x",
+    width: float = 1.0,
+    position: float | None = None,
+    max_n_points: int = 100_000,
+):
+    """
+    Plot the same vertical slice (transect) through the reference and each comparison point
+    cloud as 2D scatter plots, one panel per point cloud, with shared axes and equal scales.
+    Wide transects are stacked in one column, tall ones placed side by side (see
+    :func:`vis_common.transect_layout`).
+
+    :param reference_pc: Reference point cloud.
+    :type reference_pc: PointCloud
+    :param compare_pcs: Comparison point clouds.
+    :type compare_pcs: list[PointCloud]
+    :param attribute: Attribute to colour the points by. "classification" uses one colour per class.
+    :type attribute: str
+    :param axis: Axis the transect runs along ("x" or "y"); it is the horizontal plot axis.
+    :type axis: str
+    :param width: Total width (thickness) of the slice across the transect.
+    :type width: float
+    :param position: Centre of the slice across the transect. If None, the centre of the
+        combined extent of all point clouds is used.
+    :type position: float | None
+    :param max_n_points: Maximum number of points plotted per point cloud.
+    :type max_n_points: int
+
+    :return: The matplotlib figure.
+    :rtype: matplotlib.figure.Figure
+    """
+    return plot_transects(
+        reference_pc,
+        compare_pcs,
+        attribute=attribute,
+        axis=axis,
+        width=width,
+        positions=None if position is None else [position],
+        max_n_points=max_n_points,
+    )[0]
 
 
 def plot_vertical_profile(

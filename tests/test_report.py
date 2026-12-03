@@ -205,3 +205,54 @@ def test_report_class_distribution_only(tmp_path, pc_pair_with_coords_and_attr):
         preview=False,
     )
     assert "Class Distribution Metrics" in _report_html(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "vis_backend,suffix", [("matplotlib", "png"), ("plotly", "html")]
+)
+def test_report_transect(tmp_path, pc_pair_with_coords_and_attr, vis_backend, suffix):
+    pc_pair_with_coords_and_attr.generate_report(
+        output_folder=tmp_path,
+        attribute_list=["z"],
+        summary_statistics=False,
+        visualizations=["transect"],
+        vis_backend=vis_backend,
+        transect_attributes=["classification", "intensity"],
+        transect_axis="y",
+        transect_width=2.0,
+        transect_position=4.0,
+        preview=False,
+    )
+    html = _report_html(tmp_path)
+    assert "Transects" in html
+    assert "centred at x = 4.00 (x from 3.00 to 5.00)" in html
+    for attribute in ["classification", "intensity"]:
+        assert f"transect_y_{attribute}.{suffix}" in html
+        assert any(tmp_path.rglob(f"transect_y_{attribute}.{suffix}"))
+
+
+@pytest.mark.parametrize("vis_backend", ["matplotlib", "plotly"])
+def test_report_transect_several_positions(
+    tmp_path, pc_pair_with_coords_and_attr, vis_backend
+):
+    pc_pair_with_coords_and_attr.generate_report(
+        output_folder=tmp_path,
+        attribute_list=["z"],
+        summary_statistics=False,
+        visualizations=["transect"],
+        vis_backend=vis_backend,
+        transect_attributes=["z"],
+        transect_n_positions=3,
+        preview=False,
+    )
+    html = _report_html(tmp_path)
+    assert "at 3 positions from y = " in html
+    if vis_backend == "matplotlib":
+        assert "select with the dropdown" in html
+        for k in range(3):
+            assert f"transect_x_z_{k}.png" in html
+        # the middle position is shown first
+        assert "switchImage_" in html and "(1);" in html
+    else:
+        assert "select with the slider" in html
+        assert "transect_x_z.html" in html
