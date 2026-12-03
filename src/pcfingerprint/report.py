@@ -23,6 +23,7 @@ from numerous.html_report_generator.abstract import ReportInterface
 from numerous.html_report_generator.components.figure import Figure
 
 import pcfingerprint
+from pcfingerprint.stats import MetricKind
 
 logger = logging.getLogger("pcfingerprint")
 
@@ -423,20 +424,23 @@ def _distance_metrics(
 def _metrics_table(
     metrics_reference: dict,
     metrics_compare: list[dict],
+    kinds: dict[str, MetricKind],
     caption: str,
     label_column: str = "Metrics",
 ) -> DataFrameTable:
     """Build a table of scalar metrics with one column per point cloud.
 
-    Rows are taken from the keys of ``metrics_reference``. Values are formatted
-    by key name: keys containing "fraction" as percentages, keys containing
-    "number" (or equal to "total points") as integers with thousand separators,
-    other numbers with four decimal places. Missing values (NaN) are shown as "n/a".
+    Rows are taken from the keys of ``metrics_reference``. Each row is formatted by the
+    kind of its metric (see :func:`_format_by_kind`). Missing values (NaN or None) are
+    shown as "n/a".
 
     :param metrics_reference: Metrics of the reference point cloud
     :type metrics_reference: dict
     :param metrics_compare: Metrics of each comparison point cloud, same keys as the reference
     :type metrics_compare: list[dict]
+    :param kinds: Kind of each metric, as returned by the ``stats.compute_*`` functions
+        with ``return_kinds=True``. Must contain every key of ``metrics_reference``.
+    :type kinds: dict[str, MetricKind]
     :param caption: Table caption
     :type caption: str
     :param label_column: Header of the column holding the metric names
@@ -446,36 +450,73 @@ def _metrics_table(
     :rtype: DataFrameTable
     """
     keys = list(metrics_reference.keys())
+    _check_kinds(keys, kinds)
+    # object columns keep the type of each value (int or float) for formatting
     df = pd.DataFrame(
         {
             label_column: keys,
-            "Reference": [metrics_reference[k] for k in keys],
+            "Reference": pd.Series([metrics_reference[k] for k in keys], dtype=object),
         }
     )
-    df["Reference"] = df["Reference"].astype(object)
     # add a column for each comparison pc
     for i, s_metrics in enumerate(metrics_compare):
-        df[f"Comparison {i + 1}"] = [s_metrics[k] for k in keys]
-        df[f"Comparison {i + 1}"] = df[f"Comparison {i + 1}"].astype(object)
-    # row formatting
-    value_columns = df.columns != label_column
-    for k in keys:
-        rows = df[label_column] == k
-        if "fraction" in k:
-            fmt = "{:.3%}"
-        elif "number" in k or k == "total points":
-            # as integer with comma as thousand separator
-            fmt = "{:,.0f}"
-        else:
-            fmt = "{:.4f}"
-        df.loc[rows, value_columns] = df.loc[rows, value_columns].map(
-            partial(_format_metric_value, fmt=fmt)
+        df[f"Comparison {i + 1}"] = pd.Series(
+            [s_metrics[k] for k in keys], dtype=object
         )
+    _format_rows(df, label_column, kinds)
     return DataFrameTable(df, caption=caption)
 
 
+def _check_kinds(keys: list[str], kinds: dict[str, MetricKind]) -> None:
+    """Raise a ValueError if a metric in ``keys`` has no kind in ``kinds``."""
+    missing = [k for k in keys if k not in kinds]
+    if missing:
+        raise ValueError(f"No metric kind given for: {', '.join(missing)}")
+
+
+def _format_rows(
+    df: pd.DataFrame, label_column: str, kinds: dict[str, MetricKind]
+) -> None:
+    """Format the value cells of each row of ``df`` in place, by the kind of the row's metric."""
+    value_columns = df.columns != label_column
+    for k in df[label_column]:
+        rows = df[label_column] == k
+        df.loc[rows, value_columns] = df.loc[rows, value_columns].map(
+            partial(_format_by_kind, kind=kinds[k])
+        )
+
+
+# display format for each metric kind
+_KIND_FORMATS = {
+    MetricKind.COUNT: "{:,.0f}",  # integer with comma as thousand separator
+    MetricKind.FRACTION: "{:.3%}",
+    MetricKind.SCALE: "{:.4f}",
+    MetricKind.LOCATION: "{:.4f}",
+    MetricKind.BOUNDED_INDEX: "{:.4f}",
+    MetricKind.UNITLESS: "{:.4f}",
+}
+
+
+def _format_by_kind(value, kind: MetricKind) -> str:
+    """Format a metric value by its kind.
+
+    Integer values (e.g. the mode, or the min and max of integer data) are shown without
+    decimal places, except for fractions.
+    """
+    fmt = _KIND_FORMATS[kind]
+    if (
+        kind is not MetricKind.FRACTION
+        and isinstance(value, (int, np.integer))
+        and not isinstance(value, (bool, np.bool_))
+    ):
+        fmt = _KIND_FORMATS[MetricKind.COUNT]
+    return _format_metric_value(value, fmt)
+
+
 def _format_metric_value(value, fmt: str) -> str:
-    """Format a numeric table value with ``fmt``; NaN becomes "n/a", non-numbers are kept as text."""
+    """Format a numeric table value with ``fmt``; NaN and None become "n/a", non-numbers are kept as text."""
+    if value is None:
+        return "n/a"
     try:
         if np.isnan(value):
             return "n/a"
@@ -487,6 +528,8 @@ def _format_metric_value(value, fmt: str) -> str:
 def _summary_stats_table(metric: Metric, percentiles: Sequence[float] | None = None):
     """Build a summary-statistics table for a metric's reference (if any) and compare series.
 
+    Each row is formatted by the kind of its statistic (see :func:`_format_by_kind`).
+
     :param metric: Metric to summarize
     :type metric: Metric
     :param percentiles: Percentiles (0-100) to add as rows, e.g. (5, 25, 50, 75, 95). None adds no percentile rows.
@@ -495,19 +538,24 @@ def _summary_stats_table(metric: Metric, percentiles: Sequence[float] | None = N
     from pcfingerprint import stats
 
     stats_reference = None
+    kinds: dict[str, MetricKind] = {}
     if metric.reference is not None:
         ref_pc, ref_attr = metric.reference
-        stats_reference = stats.compute_statistics(
+        stats_reference, kinds = stats.compute_statistics(
             pcfingerprint.pcfingerprint.get_attribute_data(ref_pc, ref_attr),
             percentiles=percentiles,
+            return_kinds=True,
         )
-    stats_compares = [
-        stats.compute_statistics(
+    stats_compares = []
+    for pc, attr in metric.compares:
+        s_stats, s_kinds = stats.compute_statistics(
             pcfingerprint.pcfingerprint.get_attribute_data(pc, attr),
             percentiles=percentiles,
+            return_kinds=True,
         )
-        for pc, attr in metric.compares
-    ]
+        stats_compares.append(s_stats)
+        # the kinds do not depend on the data, so they are the same for every cloud
+        kinds.update(s_kinds)
 
     all_stats = (
         [stats_reference] if stats_reference is not None else []
@@ -523,21 +571,14 @@ def _summary_stats_table(metric: Metric, percentiles: Sequence[float] | None = N
     keys_to_remove = [k for k in keys if all(_is_null(s[k]) for s in all_stats)]
     keys = [k for k in keys if k not in keys_to_remove]
 
+    # object columns keep the type of each value (int or float) for formatting
     df = pd.DataFrame({"Statistics": keys})
     if stats_reference is not None:
-        df["Reference"] = [stats_reference[k] for k in keys]
-        df["Reference"] = df["Reference"].astype(object)
+        df["Reference"] = pd.Series([stats_reference[k] for k in keys], dtype=object)
     for i, s_stats in enumerate(stats_compares):
-        col = f"Comparison {i + 1}"
-        df[col] = [s_stats[k] for k in keys]
-        df[col] = df[col].astype(object)
+        df[f"Comparison {i + 1}"] = pd.Series([s_stats[k] for k in keys], dtype=object)
 
-    # row formatting: limit to four decimal places (mode stays as-is)
-    for k in keys:
-        if "mode" not in k:
-            df.loc[df["Statistics"] == k, df.columns != "Statistics"] = df.loc[
-                df["Statistics"] == k, df.columns != "Statistics"
-            ].map(lambda x: f"{x:.4f}")
+    _format_rows(df, "Statistics", kinds)
 
     return DataFrameTable(df, caption=f"Summary statistics for {metric.display_name}")
 
@@ -1192,10 +1233,11 @@ def generate_report(
         )
 
         # compute class distribution metrics
-        metrics_reference = stats.compute_class_distribution_metrics(
+        metrics_reference, kinds = stats.compute_class_distribution_metrics(
             reference_pc.classification,
             target_classes=unique_classes,
             class_mapping=class_mapping,
+            return_kinds=True,
         )
         metrics_compare = [
             stats.compute_class_distribution_metrics(
@@ -1209,6 +1251,7 @@ def generate_report(
         table = _metrics_table(
             metrics_reference,
             metrics_compare,
+            kinds,
             caption="Class Distribution Metrics",
             label_column="Metrics",
         )
@@ -1228,13 +1271,16 @@ def generate_report(
             z_min, z_max, height_bin_width, start=height_bin_start
         )
 
-        metrics_reference = stats.compute_height_bin_metrics(z_reference, bin_edges)
+        metrics_reference, kinds = stats.compute_height_bin_metrics(
+            z_reference, bin_edges, return_kinds=True
+        )
         metrics_compare = [
             stats.compute_height_bin_metrics(z, bin_edges) for z in z_compares
         ]
         table = _metrics_table(
             metrics_reference,
             metrics_compare,
+            kinds,
             caption=(
                 f"Height Distribution Metrics: {len(bin_edges) - 1} height bins of "
                 f"width {height_bin_width:g}, bin 0 starting at z = {bin_edges[0]:g}"
@@ -1374,8 +1420,10 @@ def generate_report(
 
         logger.info("Computing return number metrics...")
         # compute return number statistics
-        metrics_reference = stats.compute_return_number_metrics(
-            reference_pc.return_number, reference_pc.number_of_returns
+        metrics_reference, kinds = stats.compute_return_number_metrics(
+            reference_pc.return_number,
+            reference_pc.number_of_returns,
+            return_kinds=True,
         )
         metrics_compare = [
             stats.compute_return_number_metrics(
@@ -1387,6 +1435,7 @@ def generate_report(
         table = _metrics_table(
             metrics_reference,
             metrics_compare,
+            kinds,
             caption="Return Number Metrics",
             label_column="Statistics",
         )

@@ -3,6 +3,7 @@ import pytest
 
 import pcfingerprint
 from pcfingerprint.report import Metric, _metrics_table, _summary_stats_table
+from pcfingerprint.stats import MetricKind
 
 
 def _z_metric():
@@ -49,8 +50,18 @@ def test_metrics_table_layout_and_formatting():
         },
     ]
 
+    kinds = {
+        "total points": MetricKind.COUNT,
+        "number of points in class ground": MetricKind.COUNT,
+        "fraction of points in class ground": MetricKind.FRACTION,
+        "vertical entropy": MetricKind.BOUNDED_INDEX,
+    }
     table = _metrics_table(
-        metrics_reference, metrics_compare, caption="My caption", label_column="Label"
+        metrics_reference,
+        metrics_compare,
+        kinds,
+        caption="My caption",
+        label_column="Label",
     )
     df = table.table_df
 
@@ -75,6 +86,11 @@ def test_metrics_table_nan_shown_as_na():
     table = _metrics_table(
         {"fraction of x": np.nan, "number of x": 3, "vertical entropy": np.nan},
         [{"fraction of x": 0.5, "number of x": 4, "vertical entropy": 0.5}],
+        {
+            "fraction of x": MetricKind.FRACTION,
+            "number of x": MetricKind.COUNT,
+            "vertical entropy": MetricKind.BOUNDED_INDEX,
+        },
         caption="c",
     )
     rows = table.table_df.set_index("Metrics")
@@ -83,8 +99,87 @@ def test_metrics_table_nan_shown_as_na():
 
 
 def test_metrics_table_default_label_column():
-    table = _metrics_table({"a": 1.0}, [{"a": 2.0}], caption="c")
+    table = _metrics_table(
+        {"a": 1.0}, [{"a": 2.0}], {"a": MetricKind.LOCATION}, caption="c"
+    )
     assert list(table.table_df.columns) == ["Metrics", "Reference", "Comparison 1"]
+
+
+def test_metrics_table_formats_by_kind_not_by_name():
+    # the key names suggest other formats; the kinds decide
+    table = _metrics_table(
+        {"fraction-like name": 0.5, "number-like name": 1234.5},
+        [{"fraction-like name": 0.25, "number-like name": 2.0}],
+        {
+            "fraction-like name": MetricKind.LOCATION,
+            "number-like name": MetricKind.SCALE,
+        },
+        caption="c",
+    )
+    rows = table.table_df.set_index("Metrics")
+    assert list(rows.loc["fraction-like name"]) == ["0.5000", "0.2500"]
+    assert list(rows.loc["number-like name"]) == ["1234.5000", "2.0000"]
+
+
+def test_metrics_table_missing_kind_raises():
+    with pytest.raises(ValueError, match="b"):
+        _metrics_table(
+            {"a": 1.0, "b": 2.0},
+            [{"a": 1.0, "b": 2.0}],
+            {"a": MetricKind.LOCATION},
+            caption="c",
+        )
+
+
+def test_metrics_table_integer_values_without_decimals():
+    table = _metrics_table(
+        {"mode": 3, "share": 1},
+        [{"mode": np.int64(1234), "share": 0}],
+        {"mode": MetricKind.LOCATION, "share": MetricKind.FRACTION},
+        caption="c",
+    )
+    rows = table.table_df.set_index("Metrics")
+    assert list(rows.loc["mode"]) == ["3", "1,234"]
+    # fractions stay percentages, also for integer values
+    assert list(rows.loc["share"]) == ["100.000%", "0.000%"]
+
+
+def test_summary_stats_table_formats_by_kind():
+    intensity_ref = np.array([1, 2, 2, 3, 10], dtype=int)
+    intensity_cmp = np.array([2, 4, 4, 6, 20], dtype=int)
+    ref = pcfingerprint.PointCloud(coords=np.zeros((5, 3)))
+    cmp = pcfingerprint.PointCloud(coords=np.zeros((5, 3)))
+    ref.intensity = intensity_ref
+    cmp.intensity = intensity_cmp
+    metric = Metric(
+        key="intensity",
+        display_name="intensity",
+        reference=(ref, "intensity"),
+        compares=[(cmp, "intensity")],
+    )
+    rows = _summary_stats_table(metric).table_df.set_index("Statistics")
+    # integer mode, min and max without decimals
+    assert list(rows.loc["mode"]) == ["2", "4"]
+    assert list(rows.loc["max"]) == ["10", "20"]
+    # float statistics with four decimal places
+    assert list(rows.loc["mean"]) == ["3.6000", "7.2000"]
+    assert list(rows.loc["cov"]) == [
+        f"{np.std(intensity_ref) / 3.6:.4f}",
+        f"{np.std(intensity_cmp) / 7.2:.4f}",
+    ]
+
+
+def test_summary_stats_table_nan_shown_as_na():
+    # cov is NaN when the mean is 0
+    ref = pcfingerprint.PointCloud(coords=np.zeros((4, 3)))
+    cmp = pcfingerprint.PointCloud(
+        coords=np.column_stack([np.zeros(4), np.zeros(4), [1.0, 2.0, 3.0, 4.0]])
+    )
+    metric = Metric(
+        key="z", display_name="z", reference=(ref, "z"), compares=[(cmp, "z")]
+    )
+    rows = _summary_stats_table(metric).table_df.set_index("Statistics")
+    assert list(rows.loc["cov"]) == ["n/a", f"{np.std([1, 2, 3, 4]) / 2.5:.4f}"]
 
 
 def _report_html(output_folder) -> str:
