@@ -2,11 +2,62 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
+from enum import Enum
+from typing import Literal, overload
 
 import numpy as np
 import pandas as pd
 
 logger = logging.getLogger("pcfingerprint")
+
+
+class MetricKind(str, Enum):
+    """Kind of a scalar metric. It decides how a metric is formatted and how its
+    deviation from the reference is shown.
+
+    - ``COUNT``: number of points, e.g. "total points". Deviation: absolute and relative (%).
+    - ``SCALE``: spread in the unit of the attribute, e.g. std dev, iqr. Deviation: absolute
+      and relative (%).
+    - ``FRACTION``: share between 0 and 1, e.g. fraction of first returns. Deviation:
+      percentage points.
+    - ``LOCATION``: position in the unit of the attribute, e.g. mean, percentiles. Deviation:
+      absolute (optionally divided by the reference std).
+    - ``BOUNDED_INDEX``: unit-free index with a fixed range, e.g. normalized vertical
+      entropy (0 to 1). Deviation: absolute.
+    - ``UNITLESS``: unit-free, unbounded statistic that can be negative or near zero, e.g.
+      coefficient of variation, skewness, kurtosis. Deviation: absolute.
+
+    The functions ``compute_*`` in this module return the kind of each metric they compute
+    when called with ``return_kinds=True``.
+    """
+
+    COUNT = "count"
+    SCALE = "scale"
+    FRACTION = "fraction"
+    LOCATION = "location"
+    BOUNDED_INDEX = "bounded index"
+    UNITLESS = "unitless"
+
+
+@overload
+def compute_statistics(
+    data: np.ndarray,
+    location_stats=...,
+    spread_stats=...,
+    shape_stats=...,
+    percentiles: Sequence[float] | None = ...,
+    return_kinds: Literal[False] = ...,
+) -> dict: ...
+@overload
+def compute_statistics(
+    data: np.ndarray,
+    location_stats=...,
+    spread_stats=...,
+    shape_stats=...,
+    percentiles: Sequence[float] | None = ...,
+    *,
+    return_kinds: Literal[True],
+) -> tuple[dict, dict[str, MetricKind]]: ...
 
 
 def compute_statistics(
@@ -15,7 +66,8 @@ def compute_statistics(
     spread_stats=True,
     shape_stats=False,
     percentiles: Sequence[float] | None = None,
-) -> dict:
+    return_kinds: bool = False,
+) -> dict | tuple[dict, dict[str, MetricKind]]:
     """Compute summary statistics for a given data array
 
     :param data: Input data array
@@ -29,12 +81,17 @@ def compute_statistics(
     :param percentiles: Percentiles to compute, each between 0 and 100, e.g. (5, 25, 50, 75, 95).
         They are added under the keys "p5", "p25", etc. If None (default), no percentiles are computed.
     :type percentiles: Sequence[float] | None
+    :param return_kinds: If True, also return the kind of each statistic
+        (see :class:`MetricKind`)
+    :type return_kinds: bool
 
-    :return: Dictionary of computed statistics
-    :rtype: dict
+    :return: Dictionary of computed statistics; with ``return_kinds=True`` a tuple of this
+        dictionary and a dictionary with the same keys mapping to the kind of each statistic
+    :rtype: dict | tuple[dict, dict[str, MetricKind]]
     """
     mean = np.nanmean(data)
     stats = {}
+    kinds = {}
     if location_stats:
         location_stats = {
             "mean": mean,
@@ -43,6 +100,7 @@ def compute_statistics(
             "mode": int(pd.Series(data).mode()[0]) if data.dtype == int else None,
         }
         stats.update(location_stats)
+        kinds.update(dict.fromkeys(location_stats, MetricKind.LOCATION))
     if spread_stats:
         std = np.nanstd(data)
         min = np.nanmin(data)
@@ -57,19 +115,48 @@ def compute_statistics(
             "cov": std / mean if mean != 0 else np.nan,
         }
         stats.update(spread_stats)
+        kinds.update(
+            {
+                "std dev": MetricKind.SCALE,
+                "variance": MetricKind.SCALE,
+                "min": MetricKind.LOCATION,
+                "max": MetricKind.LOCATION,
+                "range": MetricKind.SCALE,
+                "iqr": MetricKind.SCALE,
+                # unit-free; the mean can be near zero or negative (e.g. for z)
+                "cov": MetricKind.UNITLESS,
+            }
+        )
     if percentiles:
         values = np.nanpercentile(data, percentiles)
-        stats.update({f"p{q:g}": value for q, value in zip(percentiles, values)})
+        percentile_stats = {f"p{q:g}": value for q, value in zip(percentiles, values)}
+        stats.update(percentile_stats)
+        kinds.update(dict.fromkeys(percentile_stats, MetricKind.LOCATION))
     if shape_stats:
         shape_stats = {
             "skewness": pd.Series(data).skew(),
             "kurtosis": pd.Series(data).kurtosis(),
         }
         stats.update(shape_stats)
+        kinds.update(dict.fromkeys(shape_stats, MetricKind.UNITLESS))
+    if return_kinds:
+        return stats, kinds
     return stats
 
 
-def compute_return_number_metrics(return_number, number_of_returns) -> dict:
+@overload
+def compute_return_number_metrics(
+    return_number, number_of_returns, return_kinds: Literal[False] = ...
+) -> dict: ...
+@overload
+def compute_return_number_metrics(
+    return_number, number_of_returns, return_kinds: Literal[True]
+) -> tuple[dict, dict[str, MetricKind]]: ...
+
+
+def compute_return_number_metrics(
+    return_number, number_of_returns, return_kinds: bool = False
+) -> dict | tuple[dict, dict[str, MetricKind]]:
     """
     Function to compute
     - fraction of first returns
@@ -80,9 +167,12 @@ def compute_return_number_metrics(return_number, number_of_returns) -> dict:
     :type return_number: sequence or np.ndarray (or laspy SubFieldView)
     :param number_of_returns: Array of number of returns
     :type number_of_returns: sequence or np.ndarray (or laspy SubFieldView)
+    :param return_kinds: If True, also return the kind of each metric (see :class:`MetricKind`)
+    :type return_kinds: bool
 
-    :return: Dictionary of return number metrics
-    :rtype: dict
+    :return: Dictionary of return number metrics; with ``return_kinds=True`` a tuple of this
+        dictionary and a dictionary with the same keys mapping to the kind of each metric
+    :rtype: dict | tuple[dict, dict[str, MetricKind]]
     """
     assert return_number.shape == number_of_returns.shape, (
         "return_number and number_of_returns must have the same shape"
@@ -98,26 +188,55 @@ def compute_return_number_metrics(return_number, number_of_returns) -> dict:
     )
     multiple_returns = int(np.sum(number_of_returns > 1))
     single_returns = int(np.sum(number_of_returns == 1))
-    metrics = {
+    counts = {
         "number of returns": total_points,
         "number of first returns": first_returns,
         "number of intermediate returns": intermediate_returns,
         "number of last returns": last_returns,
         "number of single returns": single_returns,
         "number of multiple returns": multiple_returns,
+    }
+    fractions = {
         "fraction of first returns": first_returns / total_points,
         "fraction of intermediate returns": intermediate_returns / total_points,
         "fraction of last returns": last_returns / total_points,
         "fraction of single returns": single_returns / total_points,
         "fraction of multiple returns": multiple_returns / total_points,
     }
+    metrics = {**counts, **fractions}
 
+    if return_kinds:
+        kinds = {
+            **dict.fromkeys(counts, MetricKind.COUNT),
+            **dict.fromkeys(fractions, MetricKind.FRACTION),
+        }
+        return metrics, kinds
     return metrics
 
 
+@overload
 def compute_class_distribution_metrics(
-    class_labels, target_classes: list[int], class_mapping: dict[int, str] | None = None
-) -> dict:
+    class_labels,
+    target_classes: list[int],
+    class_mapping: dict[int, str] | None = ...,
+    return_kinds: Literal[False] = ...,
+) -> dict: ...
+@overload
+def compute_class_distribution_metrics(
+    class_labels,
+    target_classes: list[int],
+    class_mapping: dict[int, str] | None = ...,
+    *,
+    return_kinds: Literal[True],
+) -> tuple[dict, dict[str, MetricKind]]: ...
+
+
+def compute_class_distribution_metrics(
+    class_labels,
+    target_classes: list[int],
+    class_mapping: dict[int, str] | None = None,
+    return_kinds: bool = False,
+) -> dict | tuple[dict, dict[str, MetricKind]]:
     """
     Function to compute simple class distribution metrics, including:
     - number of points in each class
@@ -129,9 +248,12 @@ def compute_class_distribution_metrics(
     :type target_classes: list[int]
     :param class_mapping: Optional dict mapping class values to class names
     :type class_mapping: dict[int, str] | None
+    :param return_kinds: If True, also return the kind of each metric (see :class:`MetricKind`)
+    :type return_kinds: bool
 
-    :return: Dictionary of class distribution metrics
-    :rtype: dict
+    :return: Dictionary of class distribution metrics; with ``return_kinds=True`` a tuple of
+        this dictionary and a dictionary with the same keys mapping to the kind of each metric
+    :rtype: dict | tuple[dict, dict[str, MetricKind]]
     """
     class_labels = np.array(class_labels)
     total_points = int(class_labels.shape[0])
@@ -155,12 +277,17 @@ def compute_class_distribution_metrics(
             "Some classes may be missing or extra."
         )
     metrics = {"total points": total_points}
+    kinds = {"total points": MetricKind.COUNT}
     for cls, count in zip(unique_classes, counts):
         class_name = (
             class_mapping.get(cls, f"Class {cls}") if class_mapping else f"Class {cls}"
         )
         metrics[f"number of points in class {class_name}"] = count
         metrics[f"fraction of points in class {class_name}"] = count / total_points
+        kinds[f"number of points in class {class_name}"] = MetricKind.COUNT
+        kinds[f"fraction of points in class {class_name}"] = MetricKind.FRACTION
+    if return_kinds:
+        return metrics, kinds
     return metrics
 
 
@@ -215,7 +342,19 @@ def compute_height_bin_edges(
     return start + np.arange(n_bins + 1) * bin_width
 
 
-def compute_height_bin_metrics(z, bin_edges: Sequence[float] | np.ndarray) -> dict:
+@overload
+def compute_height_bin_metrics(
+    z, bin_edges: Sequence[float] | np.ndarray, return_kinds: Literal[False] = ...
+) -> dict: ...
+@overload
+def compute_height_bin_metrics(
+    z, bin_edges: Sequence[float] | np.ndarray, return_kinds: Literal[True]
+) -> tuple[dict, dict[str, MetricKind]]: ...
+
+
+def compute_height_bin_metrics(
+    z, bin_edges: Sequence[float] | np.ndarray, return_kinds: bool = False
+) -> dict | tuple[dict, dict[str, MetricKind]]:
     """
     Function to compute height distribution metrics from binned heights, including:
     - number of points in each height bin
@@ -236,9 +375,12 @@ def compute_height_bin_metrics(z, bin_edges: Sequence[float] | np.ndarray) -> di
     :type z: sequence or np.ndarray
     :param bin_edges: Monotonically increasing bin edges, at least two
     :type bin_edges: Sequence[float] | np.ndarray
+    :param return_kinds: If True, also return the kind of each metric (see :class:`MetricKind`)
+    :type return_kinds: bool
 
-    :return: Dictionary of height bin metrics
-    :rtype: dict
+    :return: Dictionary of height bin metrics; with ``return_kinds=True`` a tuple of this
+        dictionary and a dictionary with the same keys mapping to the kind of each metric
+    :rtype: dict | tuple[dict, dict[str, MetricKind]]
     """
     z = np.asarray(z, dtype=float)
     bin_edges = np.asarray(bin_edges, dtype=float)
@@ -267,8 +409,14 @@ def compute_height_bin_metrics(z, bin_edges: Sequence[float] | np.ndarray) -> di
         "total points": total_points,
         "number of points outside height bins": total_points - binned_points,
     }
+    kinds = dict.fromkeys(metrics, MetricKind.COUNT)
     for i, (count, fraction) in enumerate(zip(counts, fractions)):
         metrics[f"number of points in height bin {i}"] = int(count)
         metrics[f"fraction of points in height bin {i}"] = fraction
+        kinds[f"number of points in height bin {i}"] = MetricKind.COUNT
+        kinds[f"fraction of points in height bin {i}"] = MetricKind.FRACTION
     metrics["vertical entropy (normalized)"] = entropy
+    kinds["vertical entropy (normalized)"] = MetricKind.BOUNDED_INDEX
+    if return_kinds:
+        return metrics, kinds
     return metrics

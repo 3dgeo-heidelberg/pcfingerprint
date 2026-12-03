@@ -2,8 +2,11 @@ import numpy as np
 import pytest
 
 from pcfingerprint.stats import (
+    MetricKind,
+    compute_class_distribution_metrics,
     compute_height_bin_edges,
     compute_height_bin_metrics,
+    compute_return_number_metrics,
     compute_statistics,
 )
 
@@ -189,3 +192,80 @@ def test_compute_height_bin_metrics_non_integer_and_negative_edges():
 def test_compute_height_bin_metrics_invalid_edges(edges):
     with pytest.raises(ValueError):
         compute_height_bin_metrics([0.5], edges)
+
+
+def test_compute_statistics_kinds():
+    data = np.arange(101, dtype=float)
+    stats, kinds = compute_statistics(
+        data, shape_stats=True, percentiles=(5, 50), return_kinds=True
+    )
+    # same keys in the same order as the statistics
+    assert list(kinds) == list(stats)
+    location = ["mean", "median", "mode", "min", "max", "p5", "p50"]
+    scale = ["std dev", "variance", "range", "iqr"]
+    unitless = ["cov", "skewness", "kurtosis"]
+    assert all(kinds[k] is MetricKind.LOCATION for k in location)
+    assert all(kinds[k] is MetricKind.SCALE for k in scale)
+    assert all(kinds[k] is MetricKind.UNITLESS for k in unitless)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"location_stats": False, "spread_stats": False, "percentiles": [25]},
+        {"location_stats": True, "spread_stats": False},
+        {"location_stats": False, "spread_stats": True, "shape_stats": True},
+    ],
+)
+def test_compute_statistics_kinds_follow_options(options):
+    stats, kinds = compute_statistics(
+        np.arange(10, dtype=float), return_kinds=True, **options
+    )
+    assert list(kinds) == list(stats)
+
+
+def test_compute_statistics_without_kinds_returns_dict():
+    assert isinstance(compute_statistics(np.arange(10, dtype=float)), dict)
+
+
+def test_compute_return_number_metrics_kinds():
+    return_number = np.array([1, 1, 2, 1, 2, 3])
+    number_of_returns = np.array([1, 2, 2, 3, 3, 3])
+    metrics, kinds = compute_return_number_metrics(
+        return_number, number_of_returns, return_kinds=True
+    )
+    assert metrics == compute_return_number_metrics(return_number, number_of_returns)
+    assert list(kinds) == list(metrics)
+    for key, kind in kinds.items():
+        expected = (
+            MetricKind.FRACTION if key.startswith("fraction") else MetricKind.COUNT
+        )
+        assert kind is expected, key
+
+
+def test_compute_class_distribution_metrics_kinds():
+    labels = np.array([2, 2, 5, 6])
+    metrics, kinds = compute_class_distribution_metrics(
+        labels,
+        target_classes=[2, 5, 6, 9],
+        class_mapping={2: "Ground", 5: "High Vegetation", 6: "Building", 9: "Water"},
+        return_kinds=True,
+    )
+    assert list(kinds) == list(metrics)
+    assert kinds["total points"] is MetricKind.COUNT
+    assert kinds["number of points in class Water"] is MetricKind.COUNT
+    assert kinds["fraction of points in class Ground"] is MetricKind.FRACTION
+    assert kinds["fraction of points in class Water"] is MetricKind.FRACTION
+
+
+def test_compute_height_bin_metrics_kinds():
+    metrics, kinds = compute_height_bin_metrics(
+        [0.5, 1.5, 1.6, 5.0], [0, 1, 2, 3], return_kinds=True
+    )
+    assert list(kinds) == list(metrics)
+    assert kinds["total points"] is MetricKind.COUNT
+    assert kinds["number of points outside height bins"] is MetricKind.COUNT
+    for i in range(3):
+        assert kinds[f"number of points in height bin {i}"] is MetricKind.COUNT
+        assert kinds[f"fraction of points in height bin {i}"] is MetricKind.FRACTION
+    assert kinds["vertical entropy (normalized)"] is MetricKind.BOUNDED_INDEX
