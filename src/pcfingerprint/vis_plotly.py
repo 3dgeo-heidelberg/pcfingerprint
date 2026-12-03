@@ -5,6 +5,7 @@ Module for visualisations on comparisons between point clouds.
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 
 import numpy as np
 import plotly.express as px
@@ -13,6 +14,7 @@ from plotly.subplots import make_subplots
 
 import pcfingerprint
 from pcfingerprint.vis_common import (
+    TransectData,
     classification_color_mapping,
     histogram_bin_edges,
     plot_grid_layout,
@@ -20,6 +22,9 @@ from pcfingerprint.vis_common import (
     prepare_distance_scatter_comp_data,
     prepare_distance_scatter_ref_data,
     prepare_histogram_data_per_class,
+    prepare_transects,
+    transect_extent,
+    transect_layout,
     vertical_profile_steps,
 )
 
@@ -576,6 +581,237 @@ def plot_histogram_per_class(
         figs.append(fig)
 
     return figs, classes
+
+
+def _transect_title(data: TransectData) -> str:
+    return (
+        f"Transect along {data.axis} at {data.across_axis} = {data.position:.2f} "
+        f"(width {data.width:g})"
+    )
+
+
+def plot_transect(
+    reference_pc,
+    compare_pcs: list,
+    attribute: str = "z",
+    axis: str = "x",
+    width: float = 1.0,
+    position: float | Sequence[float] | None = None,
+    max_n_points: int = 100_000,
+    max_total_points: int = 1_000_000,
+    active_index: int | None = None,
+) -> go.Figure:
+    """
+    Plot the same vertical slice (transect) through the reference and each comparison point
+    cloud as 2D scatter plots, one panel per point cloud, with linked axes and equal scales.
+    Wide transects are stacked in one column, tall ones placed side by side (see
+    :func:`vis_common.transect_layout`). The figure height is chosen to fit the panels; it is
+    stored in ``fig.layout.height``.
+
+    With several positions, a slider below the plot switches between them. All positions
+    share the axis ranges and the colour scale.
+
+    :param reference_pc: Reference point cloud.
+    :type reference_pc: PointCloud
+    :param compare_pcs: Comparison point clouds.
+    :type compare_pcs: list[PointCloud]
+    :param attribute: Attribute to colour the points by. "classification" adds one legend
+        entry per class, which can be toggled.
+    :type attribute: str
+    :param axis: Axis the transect runs along ("x" or "y"); it is the horizontal plot axis.
+    :type axis: str
+    :param width: Total width (thickness) of the slice across the transect.
+    :type width: float
+    :param position: Centre of the slice across the transect, or several centres for a
+        slider. If None, the centre of the combined extent of all point clouds is used.
+    :type position: float | Sequence[float] | None
+    :param max_n_points: Maximum number of points plotted per point cloud and position.
+    :type max_n_points: int
+    :param max_total_points: Maximum number of points in the whole figure, which is stored
+        completely in the HTML file. With many positions or point clouds, each slice is
+        subsampled further to stay below it.
+    :type max_total_points: int
+    :param active_index: Index of the position shown first. If None, the middle one.
+    :type active_index: int | None
+    """
+    positions: list[float] | None
+    if position is None:
+        positions = None
+    elif np.ndim(position) == 0:
+        positions = [float(position)]  # type: ignore[arg-type]
+    else:
+        positions = [float(p) for p in position]  # type: ignore[union-attr]
+    n_positions = 1 if positions is None else len(positions)
+    n_clouds = len(compare_pcs) + 1
+    per_slice = min(max_n_points, max(1, max_total_points // (n_positions * n_clouds)))
+    if per_slice < max_n_points:
+        logger.info(
+            f"Plotting at most {per_slice} points per transect slice, to keep the "
+            f"figure below {max_total_points} points."
+        )
+    datas = prepare_transects(
+        reference_pc,
+        compare_pcs,
+        attribute=attribute,
+        axis=axis,
+        width=width,
+        positions=positions,
+        max_n_points=per_slice,
+    )
+    if active_index is None:
+        active_index = len(datas) // 2
+
+    titles = ["Reference Point Cloud"] + [
+        f"Comparison Point Cloud {i + 1}" for i in range(len(compare_pcs))
+    ]
+    nrows, ncols, aspect = transect_layout(datas)
+    fig = make_subplots(
+        rows=nrows,
+        cols=ncols,
+        shared_xaxes=True,
+        shared_yaxes=True,
+        vertical_spacing=0.25 / nrows,
+        horizontal_spacing=0.15 / ncols,
+        subplot_titles=titles,
+    )
+    hover = (
+        f"{axis}: %{{x:.2f}}<br>z: %{{y:.2f}}<br>{attribute}: "
+        "%{customdata:.4g}<extra>%{fullData.name}</extra>"
+    )
+
+    # position index of each trace, to switch the visible traces with the slider
+    trace_step: list[int] = []
+    for step, data in enumerate(datas):
+        visible = step == active_index
+        legend_shown: set = set()
+        for i, (title, h, z, values) in enumerate(
+            zip(titles, data.horizontal, data.z, data.values)
+        ):
+            row, col = (i + 1, 1) if ncols == 1 else (1, i + 1)
+            # float32 halves the size of the HTML file; precision is plenty for plotting
+            h = h.astype(np.float32)
+            z = z.astype(np.float32)
+            if data.class_values is not None and data.class_colors is not None:
+                for k, (class_value, color) in enumerate(
+                    zip(data.class_values, data.class_colors)
+                ):
+                    in_class = values == class_value
+                    if not np.any(in_class):
+                        continue
+                    # one legend entry per class, from the first panel that contains it
+                    show = class_value not in legend_shown
+                    legend_shown.add(class_value)
+                    fig.add_trace(
+                        go.Scattergl(
+                            x=h[in_class],
+                            y=z[in_class],
+                            mode="markers",
+                            marker={"size": 2, "color": color},
+                            name=str(class_value),
+                            legendgroup=str(class_value),
+                            legendrank=1000 + k,
+                            showlegend=show,
+                            visible=visible,
+                            customdata=values[in_class],
+                            hovertemplate=hover,
+                        ),
+                        row=row,
+                        col=col,
+                    )
+                    trace_step.append(step)
+            else:
+                marker = {
+                    "size": 2,
+                    "color": values.astype(np.float32),
+                    "colorscale": "Viridis",
+                    "cmin": data.vmin,
+                    "cmax": data.vmax,
+                    "showscale": i == 0,
+                }
+                if i == 0:
+                    marker["colorbar"] = {"title": attribute}
+                fig.add_trace(
+                    go.Scattergl(
+                        x=h,
+                        y=z,
+                        mode="markers",
+                        marker=marker,
+                        name=title,
+                        showlegend=False,
+                        visible=visible,
+                        customdata=values.astype(np.float32),
+                        hovertemplate=hover,
+                    ),
+                    row=row,
+                    col=col,
+                )
+                trace_step.append(step)
+
+    for i in range(n_clouds):
+        row, col = (i + 1, 1) if ncols == 1 else (1, i + 1)
+        # equal scale of the horizontal axis and z
+        fig.update_yaxes(
+            scaleanchor="x" if i == 0 else f"x{i + 1}",
+            scaleratio=1,
+            row=row,
+            col=col,
+        )
+    if ncols == 1:
+        fig.update_yaxes(title_text="z")
+        fig.update_xaxes(title_text=axis, row=nrows, col=1)
+    else:
+        # make_subplots only links the x axes within a column
+        fig.update_xaxes(title_text=axis, matches="x")
+        fig.update_yaxes(title_text="z", row=1, col=1)
+
+    # common ranges for all panels and positions, so that they line up
+    extent = transect_extent(datas)
+    if extent is not None:
+        h_min, h_max, z_min, z_max = extent
+        h_pad = 0.02 * max(h_max - h_min, 1e-9)
+        z_pad = 0.03 * max(z_max - z_min, 1e-9)
+        fig.update_xaxes(range=[h_min - h_pad, h_max + h_pad])
+        fig.update_yaxes(range=[z_min - z_pad, z_max + z_pad])
+
+    # size the panels close to the data aspect at a typical width of ~1000 px
+    if ncols == 1:
+        panel_height = int(np.clip(1000 * aspect, 150, 450))
+        height = nrows * panel_height + 150
+    else:
+        panel_height = int(np.clip(1000 / ncols * aspect, 300, 700))
+        height = panel_height + 170
+
+    if len(datas) > 1:
+        steps = [
+            {
+                "method": "update",
+                "label": f"{data.position:.2f}",
+                "args": [
+                    {"visible": [s == step for s in trace_step]},
+                    {"title.text": _transect_title(data)},
+                ],
+            }
+            for step, data in enumerate(datas)
+        ]
+        fig.update_layout(
+            sliders=[
+                {
+                    "active": active_index,
+                    "currentvalue": {"prefix": f"{datas[0].across_axis} = "},
+                    "pad": {"t": 60},
+                    "steps": steps,
+                }
+            ]
+        )
+        height += 100
+
+    fig.update_layout(
+        template="plotly_white",
+        title=_transect_title(datas[active_index]),
+        height=height,
+        legend={"itemsizing": "constant", "title": {"text": attribute}},
+    )
+    return fig
 
 
 def plot_vertical_profile(

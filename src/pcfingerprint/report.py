@@ -151,6 +151,7 @@ class IFrameFigure(Figure):
         html_path: Path | str,
         caption: str = "",
         notes: list[str] | None = None,
+        height: str = "600px",
     ):
         """Initialize an iframe-backed report figure.
 
@@ -160,9 +161,12 @@ class IFrameFigure(Figure):
         :type caption: str
         :param notes: Optional notes to include with the caption.
         :type notes: list[str] | None
+        :param height: CSS height of the iframe.
+        :type height: str
         """
         super().__init__(caption, notes)
         self.html_path = html_path
+        self.height = height
 
     def _as_html_figure_content(self, report: ReportInterface):
         """Render the iframe figure as HTML content.
@@ -174,7 +178,7 @@ class IFrameFigure(Figure):
         """
         html = f"""
                 <div style='display: inline-flex; width: 100%;'>
-                    <iframe data-src="{self.html_path}" src="about:blank" title="Figure {report.figure_number}" width="100%" height="600px" style="border:none;"></iframe>
+                    <iframe data-src="{self.html_path}" src="about:blank" title="Figure {report.figure_number}" width="100%" height="{self.height}" style="border:none;"></iframe>
                 </div>
                 """
         return html
@@ -193,6 +197,7 @@ class FigureSelection(Figure):
         render_mode: str = "image",
         caption: str = "",
         notes: list[str] | None = None,
+        default_index: int = 0,
     ):
         """Initialize a dropdown-controlled figure selection.
 
@@ -206,6 +211,8 @@ class FigureSelection(Figure):
         :type caption: str
         :param notes: Optional notes to include with the caption.
         :type notes: list[str] | None
+        :param default_index: Index of the figure shown first.
+        :type default_index: int
         :raises ValueError: If file and label counts differ, no files are provided, or mode is invalid.
         """
         super().__init__(caption, notes)
@@ -216,10 +223,13 @@ class FigureSelection(Figure):
             raise ValueError("At least one figure must be provided")
         if render_mode not in ("image", "iframe"):
             raise ValueError("render_mode must be either 'image' or 'iframe'")
+        if not 0 <= default_index < len(figure_paths):
+            raise ValueError("default_index must point to one of the figures")
 
         self.figure_paths = figure_paths
         self.figure_labels = figure_labels
         self.render_mode = render_mode
+        self.default_index = default_index
 
     def _as_html_figure_content(self, report: ReportInterface) -> str:
         """Render figure-selection HTML with dropdown and switchable images.
@@ -235,13 +245,13 @@ class FigureSelection(Figure):
         # Create the dropdown options
         options_html = ""
         for i, label in enumerate(self.figure_labels):
-            selected = "selected" if i == 0 else ""
+            selected = "selected" if i == self.default_index else ""
             options_html += f'<option value="{i}" {selected}>{label}</option>\n'
 
         # Create the content tags
         images_html = ""
         for i, figure_path in enumerate(self.figure_paths):
-            display_style = "block" if i == 0 else "none"
+            display_style = "block" if i == self.default_index else "none"
             if self.render_mode == "image":
                 images_html += f"""
                 <img id="{element_id}_img_{i}"
@@ -314,7 +324,7 @@ class FigureSelection(Figure):
         document.addEventListener('DOMContentLoaded', function() {{
               const container = document.getElementById('{element_id}');
               if (container && container.getClientRects().length > 0) {{
-                 switchImage_{element_id}(0);
+                 switchImage_{element_id}({self.default_index});
               }}
         }});
         </script>
@@ -763,6 +773,131 @@ def _vertical_profile_figure(
     )
 
 
+def _transect_section(
+    report,
+    reference_pc,
+    compare_pcs: list,
+    attributes: list[str],
+    axis: str,
+    width: float,
+    position: float | Sequence[float] | None,
+    n_positions: int,
+    vis_backend: str,
+) -> Section:
+    """Return a report section with one transect figure per attribute, in tabs.
+
+    With several positions, the plotly figure gets a slider and the matplotlib figures a
+    dropdown to switch between the positions.
+
+    :param attributes: Attributes to colour the transect by, one tab each.
+    :type attributes: list[str]
+    :param axis: Axis the transect runs along, "x" or "y".
+    :type axis: str
+    :param width: Total width of the slice.
+    :type width: float
+    :param position: Centre(s) of the slice across the transect; None for ``n_positions``
+        evenly spaced positions across the data.
+    :type position: float | Sequence[float] | None
+    :param n_positions: Number of evenly spaced positions if ``position`` is None.
+    :type n_positions: int
+    :param vis_backend: "matplotlib" or "plotly"
+    :type vis_backend: str
+    """
+    from pcfingerprint.vis_common import transect_positions
+
+    if vis_backend not in ("matplotlib", "plotly"):
+        raise NotImplementedError(
+            f"Visualization backend {vis_backend} not supported for the transect."
+        )
+
+    # computed once, so that all tabs show the same slices
+    if position is None:
+        positions = transect_positions([reference_pc, *compare_pcs], axis, n_positions)
+    elif np.ndim(position) == 0:
+        positions = [float(position)]  # type: ignore[arg-type]
+    else:
+        positions = [float(p) for p in position]  # type: ignore[union-attr]
+    across_axis = "y" if axis == "x" else "x"
+    active = len(positions) // 2
+
+    if len(positions) == 1:
+        p = positions[0]
+        where = (
+            f"centred at {across_axis} = {p:.2f} ({across_axis} from "
+            f"{p - width / 2:.2f} to {p + width / 2:.2f})"
+        )
+    else:
+        control = "slider" if vis_backend == "plotly" else "dropdown"
+        where = (
+            f"at {len(positions)} positions from {across_axis} = {positions[0]:.2f} "
+            f"to {positions[-1]:.2f} (select with the {control})"
+        )
+    logger.info(f"Generating transects along {axis}, {width:g} wide, {where}...")
+
+    tab_content: dict = {}
+    for attribute in attributes:
+        caption = (
+            f"Transect along the {axis} axis, {width:g} wide, {where}, "
+            f"coloured by {attribute}"
+        )
+        stem = f"transect_{axis}_{attribute}"
+        if vis_backend == "matplotlib":
+            from pcfingerprint.vis_matplotlib import plot_transects
+
+            figs = plot_transects(
+                reference_pc,
+                compare_pcs,
+                attribute=attribute,
+                axis=axis,
+                width=width,
+                positions=positions,
+            )
+            fig_files = []
+            for k, fig in enumerate(figs):
+                suffix = "" if len(figs) == 1 else f"_{k}"
+                fig_file = report.target_folder / IMG_FOLDER / f"{stem}{suffix}.png"
+                fig.savefig(fig_file, format="png", dpi=150)
+                plt.close(fig)
+                fig_files.append(fig_file.relative_to(report.target_folder))
+            if len(fig_files) == 1:
+                tab_content[attribute] = MatplotlibFigure(
+                    image_path=fig_files[0], caption=caption
+                )
+            else:
+                tab_content[attribute] = FigureSelection(
+                    figure_paths=fig_files,
+                    figure_labels=[f"{across_axis} = {p:.2f}" for p in positions],
+                    render_mode="image",
+                    caption=caption,
+                    default_index=active,
+                )
+        else:
+            from pcfingerprint.vis_plotly import plot_transect
+
+            fig = plot_transect(
+                reference_pc,
+                compare_pcs,
+                attribute=attribute,
+                axis=axis,
+                width=width,
+                position=positions,
+                active_index=active,
+            )
+            fig_file = report.target_folder / IMG_FOLDER / f"{stem}.html"
+            fig.write_html(fig_file, config={"responsive": True})
+            tab_content[attribute] = IFrameFigure(
+                html_path=fig_file.relative_to(report.target_folder),
+                caption=caption,
+                height=f"{int(fig.layout.height) + 20}px",
+            )
+
+    section = Section(section_title="Transects")
+    tabs = Tabs()
+    tabs.add_tabs(tab_content)
+    section.add_content({"transect_tabs": tabs})
+    return section
+
+
 def generate_report(
     reference_pc,
     compare_pcs: list,
@@ -780,6 +915,11 @@ def generate_report(
     class_mapping: dict[int, str] | None = None,
     visualizations: list[str] | None = None,
     vis_backend: str = "matplotlib",
+    transect_attributes: list[str] | None = None,
+    transect_axis: str = "x",
+    transect_width: float = 1.0,
+    transect_position: float | Sequence[float] | None = None,
+    transect_n_positions: int = 1,
     preview: bool = True,
 ):
     """Generate an HTML report comparing reference and comparison point clouds.
@@ -812,6 +952,16 @@ def generate_report(
     :type visualizations: list[str]
     :param vis_backend: Visualization backend to use.
     :type vis_backend: str
+    :param transect_attributes: Attributes to colour the transect by, one tab each. If None, ``attribute_list`` is used (or "z" if it is empty). Only used with the "transect" visualization.
+    :type transect_attributes: list[str] | None
+    :param transect_axis: Axis the transect runs along, "x" or "y". The slice is thin along the other horizontal axis.
+    :type transect_axis: str
+    :param transect_width: Total width (thickness) of the transect slice.
+    :type transect_width: float
+    :param transect_position: Centre of the slice across the transect, or several centres to switch between. If None, ``transect_n_positions`` evenly spaced positions across the combined extent of all point clouds are used.
+    :type transect_position: float | Sequence[float] | None
+    :param transect_n_positions: Number of evenly spaced transect positions if ``transect_position`` is None. 1 gives one transect through the centre.
+    :type transect_n_positions: int
     :param preview: Whether to start a local web server and open the report in a browser.
     :type preview: bool
     :raises NotImplementedError: If an unsupported visualization backend is requested.
@@ -933,6 +1083,19 @@ def generate_report(
             scatter_tabs.add_tabs(tab_content_scatter)
             section.add_content({"3d_scatter_tabs": scatter_tabs})
         block_content["section_3d_scatter"] = section
+
+    if "transect" in visualizations:
+        block_content["section_transect"] = _transect_section(
+            report,
+            reference_pc,
+            compare_pcs,
+            attributes=transect_attributes or attribute_list or ["z"],
+            axis=transect_axis,
+            width=transect_width,
+            position=transect_position,
+            n_positions=transect_n_positions,
+            vis_backend=vis_backend,
+        )
 
     # Section for attribute comparisons
     section = Section(section_title="Attribute Comparisons")
