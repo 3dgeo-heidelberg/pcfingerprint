@@ -20,9 +20,11 @@ import numpy as np
 import pandas as pd
 from numerous.html_report_generator import DataFrameTable, Report, Section, Tabs
 from numerous.html_report_generator.abstract import ReportInterface
+from numerous.html_report_generator.block import Block
 from numerous.html_report_generator.components.figure import Figure
 
 import pcfingerprint
+from pcfingerprint.stats import MetricKind
 
 logger = logging.getLogger("pcfingerprint")
 
@@ -420,23 +422,79 @@ def _distance_metrics(
     return metrics
 
 
+class _ScopedTabs(Tabs):
+    """Tabs that can be nested inside other tabs.
+
+    The script of :class:`Tabs` hides every element of class "tabcontent" inside the tabs,
+    including the contents of nested tabs, so a nested tab is empty after the outer tab is
+    switched. Here, the script only switches the direct children of these tabs. The HTML
+    classes are the same as for :class:`Tabs`, so the styling is unchanged.
+
+    The ids of the tabs and their panels are allocated by the report, as in :class:`Tabs`
+    of numerous-html-report-generator 1.8 (``Tabs._ensure_ids``).
+    """
+
+    def _as_html(self, report: ReportInterface) -> str:
+        self._ensure_ids(report)
+        root_id = f"tabs_{self.id}"
+        function_name = f"openTab_{self.id}"
+        buttons = []
+        divs = []
+        for label, content in self.tabs.items():
+            tab_id = f"tab_{self._panel_ids[label]}"
+            html = content._as_html(report) if isinstance(content, Block) else content
+            buttons.append(
+                f'<button class="tablinks" '
+                f"onclick=\"{function_name}(this, '{tab_id}')\">{label}</button>"
+            )
+            divs.append(
+                f'<div id="{tab_id}" class="tabcontent" style="display: block;" '
+                f'width="100%">{html}</div>'
+            )
+        script = f"""<script>
+            function {function_name}(button, tabId) {{
+              var root = document.getElementById('{root_id}');
+              root.querySelectorAll(':scope > .tabcontent').forEach(function (el) {{
+                el.style.display = 'none';
+              }});
+              root.querySelectorAll(':scope > .tab > .tablinks').forEach(function (el) {{
+                el.classList.remove('active');
+              }});
+              document.getElementById(tabId).style.display = 'block';
+              button.classList.add('active');
+            }}
+            (function () {{
+              var first = document.querySelector('#{root_id} > .tab > .tablinks');
+              if (first) {{ first.click(); }}
+            }})();
+            </script>"""
+        return (
+            f'<div id="{root_id}"><div class="tab">{"".join(buttons)}</div>'
+            f"{''.join(divs)}</div>{script}"
+        )
+
+
 def _metrics_table(
-    metrics_reference: dict,
+    metrics_reference: dict | None,
     metrics_compare: list[dict],
+    kinds: dict[str, MetricKind],
     caption: str,
     label_column: str = "Metrics",
 ) -> DataFrameTable:
     """Build a table of scalar metrics with one column per point cloud.
 
-    Rows are taken from the keys of ``metrics_reference``. Values are formatted
-    by key name: keys containing "fraction" as percentages, keys containing
-    "number" (or equal to "total points") as integers with thousand separators,
-    other numbers with four decimal places. Missing values (NaN) are shown as "n/a".
+    Rows are taken from the keys of ``metrics_reference`` (or of the first comparison, if
+    there is no reference). Each row is formatted by the kind of its metric (see
+    :func:`_format_by_kind`). Missing values (NaN or None) are shown as "n/a".
 
-    :param metrics_reference: Metrics of the reference point cloud
-    :type metrics_reference: dict
+    :param metrics_reference: Metrics of the reference point cloud. None leaves out the
+        reference column.
+    :type metrics_reference: dict | None
     :param metrics_compare: Metrics of each comparison point cloud, same keys as the reference
     :type metrics_compare: list[dict]
+    :param kinds: Kind of each metric, as returned by the ``stats.compute_*`` functions
+        with ``return_kinds=True``. Must contain every metric of the table.
+    :type kinds: dict[str, MetricKind]
     :param caption: Table caption
     :type caption: str
     :param label_column: Header of the column holding the metric names
@@ -445,101 +503,457 @@ def _metrics_table(
     :return: Formatted table
     :rtype: DataFrameTable
     """
-    keys = list(metrics_reference.keys())
-    df = pd.DataFrame(
-        {
-            label_column: keys,
-            "Reference": [metrics_reference[k] for k in keys],
-        }
-    )
-    df["Reference"] = df["Reference"].astype(object)
+    keys = list((metrics_reference or metrics_compare[0]).keys())
+    _check_kinds(keys, kinds)
+    # object columns keep the type of each value (int or float) for formatting
+    df = pd.DataFrame({label_column: keys})
+    if metrics_reference is not None:
+        df["Reference"] = pd.Series([metrics_reference[k] for k in keys], dtype=object)
     # add a column for each comparison pc
     for i, s_metrics in enumerate(metrics_compare):
-        df[f"Comparison {i + 1}"] = [s_metrics[k] for k in keys]
-        df[f"Comparison {i + 1}"] = df[f"Comparison {i + 1}"].astype(object)
-    # row formatting
-    value_columns = df.columns != label_column
-    for k in keys:
-        rows = df[label_column] == k
-        if "fraction" in k:
-            fmt = "{:.3%}"
-        elif "number" in k or k == "total points":
-            # as integer with comma as thousand separator
-            fmt = "{:,.0f}"
-        else:
-            fmt = "{:.4f}"
-        df.loc[rows, value_columns] = df.loc[rows, value_columns].map(
-            partial(_format_metric_value, fmt=fmt)
+        df[f"Comparison {i + 1}"] = pd.Series(
+            [s_metrics[k] for k in keys], dtype=object
         )
+    _format_rows(df, label_column, kinds)
     return DataFrameTable(df, caption=caption)
 
 
+DEVIATION_NOTE = (
+    "Deviations are comparison minus reference; the reference column shows the "
+    "reference values. Counts and spreads: absolute deviation (relative deviation in %). "
+    "Fractions: deviation in percentage points (pp). Locations: absolute deviation "
+    "(in reference standard deviations, σ, where available). Other metrics: absolute "
+    "deviation. n/a: value missing, or relative deviation with a reference of 0."
+)
+
+DEVIATION_HIGHLIGHT_NOTE = (
+    "Colours: blue = below the reference, orange = above; the stronger the colour, the "
+    "larger the deviation (full colour at 25 % for counts and spreads, 5 pp for fractions, "
+    "1 σ for locations, 0.1 for bounded indices, 0.5 for other unit-free statistics; "
+    "locations without σ are not coloured). Bold: comparison closest to the reference "
+    "in the row; underlined: farthest from it."
+)
+
+
+class _StyledDataFrameTable(DataFrameTable):
+    """A :class:`DataFrameTable` with a CSS style for each cell.
+
+    ``cell_styles`` has the same shape, index and columns as ``table_df``; each entry is a
+    CSS declaration string (empty for no style). The table keeps the HTML class
+    "dataframe" and the border of :meth:`pandas.DataFrame.to_html`, so it is styled like the
+    other tables of the report.
+    """
+
+    def __init__(self, table_df: pd.DataFrame, cell_styles: pd.DataFrame, **kwargs):
+        super().__init__(table_df, **kwargs)
+        self.cell_styles = cell_styles
+
+    def as_html_figure_content(self):
+        styler = (
+            self.table_df.style.apply(lambda _: self.cell_styles, axis=None)
+            .hide(axis="index")
+            .set_table_attributes('border="1" class="dataframe"')
+        )
+        return styler.to_html()
+
+
+def _deviations_table(
+    metrics_reference: dict,
+    metrics_compare: list[dict],
+    kinds: dict[str, MetricKind],
+    caption: str,
+    label_column: str = "Metrics",
+    reference_std: float | None = None,
+) -> _StyledDataFrameTable:
+    """Build a table of the deviations of each comparison point cloud from the reference.
+
+    Same layout as :func:`_metrics_table`. The reference column keeps the formatted
+    reference values; each comparison column shows ``comparison - reference`` in the form
+    that fits the kind of the metric (see :func:`_deviation`). The deviation cells are
+    coloured by the direction and size of the deviation (see :func:`_deviation_colour`).
+    With at least two comparisons, the comparison closest to the reference in each row is
+    shown in bold and the farthest underlined (see :func:`_closest_and_farthest`).
+
+    :param metrics_reference: Metrics of the reference point cloud
+    :type metrics_reference: dict
+    :param metrics_compare: Metrics of each comparison point cloud, same keys as the reference
+    :type metrics_compare: list[dict]
+    :param kinds: Kind of each metric. Must contain every key of ``metrics_reference``.
+    :type kinds: dict[str, MetricKind]
+    :param caption: Table caption
+    :type caption: str
+    :param label_column: Header of the column holding the metric names
+    :type label_column: str
+    :param reference_std: Standard deviation of the reference data, used to standardize
+        the deviations of location metrics. None (default) does not standardize them.
+    :type reference_std: float | None
+
+    :return: Formatted table
+    :rtype: _StyledDataFrameTable
+    """
+    keys = list(metrics_reference.keys())
+    _check_kinds(keys, kinds)
+    compare_columns = [f"Comparison {i + 1}" for i in range(len(metrics_compare))]
+    texts = {}
+    styles = {}
+    for k in keys:
+        deviations = [
+            _deviation(metrics_reference[k], s_metrics[k], kinds[k], reference_std)
+            for s_metrics in metrics_compare
+        ]
+        closest, farthest = _closest_and_farthest([d.absolute for d in deviations])
+        texts[k] = [d.text for d in deviations]
+        styles[k] = [
+            _deviation_style(d, kinds[k], i in closest, i in farthest)
+            for i, d in enumerate(deviations)
+        ]
+    df = pd.DataFrame(
+        {
+            label_column: keys,
+            "Reference": [
+                _format_by_kind(metrics_reference[k], kinds[k]) for k in keys
+            ],
+        }
+    )
+    cell_styles = pd.DataFrame({label_column: [""] * len(keys), "Reference": ""})
+    for i, column in enumerate(compare_columns):
+        df[column] = [texts[k][i] for k in keys]
+        cell_styles[column] = [styles[k][i] for k in keys]
+    return _StyledDataFrameTable(
+        df,
+        cell_styles,
+        caption=caption,
+        notes=[DEVIATION_NOTE, DEVIATION_HIGHLIGHT_NOTE],
+    )
+
+
+def _metrics_content(
+    metrics_reference: dict | None,
+    metrics_compare: list[dict],
+    kinds: dict[str, MetricKind],
+    caption: str,
+    label_column: str = "Metrics",
+    reference_std: float | None = None,
+) -> DataFrameTable | _ScopedTabs:
+    """Build the report content for a table of scalar metrics.
+
+    With a reference, this is a pair of tabs: "Absolute" (:func:`_metrics_table`) and
+    "Deviations" (:func:`_deviations_table`, which uses ``reference_std``). Without a
+    reference, there is nothing to compare to, and only the absolute table is returned.
+    """
+    absolute = _metrics_table(
+        metrics_reference, metrics_compare, kinds, caption, label_column
+    )
+    if metrics_reference is None:
+        return absolute
+    deviations = _deviations_table(
+        metrics_reference,
+        metrics_compare,
+        kinds,
+        f"{caption}: deviations from the reference",
+        label_column,
+        reference_std=reference_std,
+    )
+    tabs = _ScopedTabs()
+    tabs.add_tabs({"Absolute": absolute, "Deviations": deviations})
+    return tabs
+
+
+def _check_kinds(keys: list[str], kinds: dict[str, MetricKind]) -> None:
+    """Raise a ValueError if a metric in ``keys`` has no kind in ``kinds``."""
+    missing = [k for k in keys if k not in kinds]
+    if missing:
+        raise ValueError(f"No metric kind given for: {', '.join(missing)}")
+
+
+def _format_rows(
+    df: pd.DataFrame, label_column: str, kinds: dict[str, MetricKind]
+) -> None:
+    """Format the value cells of each row of ``df`` in place, by the kind of the row's metric."""
+    value_columns = df.columns != label_column
+    for k in df[label_column]:
+        rows = df[label_column] == k
+        df.loc[rows, value_columns] = df.loc[rows, value_columns].map(
+            partial(_format_by_kind, kind=kinds[k])
+        )
+
+
+# display format for each metric kind
+_KIND_FORMATS = {
+    MetricKind.COUNT: "{:,.0f}",  # integer with comma as thousand separator
+    MetricKind.FRACTION: "{:.3%}",
+    MetricKind.SCALE: "{:.4f}",
+    MetricKind.LOCATION: "{:.4f}",
+    MetricKind.BOUNDED_INDEX: "{:.4f}",
+    MetricKind.UNITLESS: "{:.4f}",
+}
+
+
+def _is_integer(value) -> bool:
+    """Whether ``value`` is an integer number (not a bool)."""
+    return isinstance(value, (int, np.integer)) and not isinstance(
+        value, (bool, np.bool_)
+    )
+
+
+def _format_by_kind(value, kind: MetricKind) -> str:
+    """Format a metric value by its kind.
+
+    Integer values (e.g. the mode, or the min and max of integer data) are shown without
+    decimal places, except for fractions.
+    """
+    fmt = _KIND_FORMATS[kind]
+    if kind is not MetricKind.FRACTION and _is_integer(value):
+        fmt = _KIND_FORMATS[MetricKind.COUNT]
+    return _format_metric_value(value, fmt)
+
+
 def _format_metric_value(value, fmt: str) -> str:
-    """Format a numeric table value with ``fmt``; NaN becomes "n/a", non-numbers are kept as text."""
+    """Format a numeric table value with ``fmt``; NaN and None become "n/a", non-numbers are kept as text."""
+    if _is_missing(value):
+        return "n/a"
     try:
-        if np.isnan(value):
-            return "n/a"
-    except TypeError:
+        return fmt.format(value)
+    except (TypeError, ValueError):
         return str(value)
-    return fmt.format(value)
+
+
+def _is_missing(value) -> bool:
+    """Whether ``value`` is None or NaN. Other non-numbers are not missing."""
+    if value is None:
+        return True
+    try:
+        return bool(np.isnan(value))
+    except TypeError:
+        return False
+
+
+# a reference value with an absolute value up to this is treated as 0 for relative deviations
+_RELATIVE_ZERO_TOLERANCE = 1e-12
+
+
+@dataclass
+class _Deviation:
+    """Deviation ``compare - reference`` of one metric for one comparison point cloud."""
+
+    text: str
+    """Formatted deviation, see :func:`_deviation`"""
+    absolute: float | None = None
+    """``compare - reference`` in the unit of the metric; None if a value is missing"""
+    size: float | None = None
+    """Unit-free size of the deviation for the colour scale (relative deviation, pp, σ, ...);
+    None for no colour"""
+
+
+def _deviation(
+    reference, compare, kind: MetricKind, reference_std: float | None = None
+) -> _Deviation:
+    """Compute and format the deviation ``compare - reference`` of a metric by its kind.
+
+    - ``COUNT`` and ``SCALE``: absolute and relative deviation, e.g. "+1,234 (+5.20%)".
+      The relative deviation is "n/a" if the reference is 0 (up to
+      ``_RELATIVE_ZERO_TOLERANCE``). Colour size: |relative deviation|.
+    - ``FRACTION``: deviation in percentage points, e.g. "-1.250 pp". Colour size: |pp|.
+    - ``LOCATION``: absolute deviation, and the deviation in reference standard deviations
+      if ``reference_std`` is given and above 0, e.g. "+0.4000 (+0.12 σ)". Colour size:
+      |deviation in σ|; no colour without σ.
+    - ``BOUNDED_INDEX`` and ``UNITLESS``: absolute deviation, e.g. "+0.4000". Colour
+      size: |deviation|.
+
+    Integer deviations (of integer values) are shown without decimal places, as in
+    :func:`_format_by_kind`. If either value is missing, the text is "n/a".
+    """
+    if _is_missing(reference) or _is_missing(compare):
+        return _Deviation("n/a")
+    # Python ints: numpy unsigned integers (e.g. uint16 intensity) would wrap around below 0
+    if _is_integer(reference):
+        reference = int(reference)
+    if _is_integer(compare):
+        compare = int(compare)
+    deviation = compare - reference
+    if kind is MetricKind.FRACTION:
+        return _Deviation(f"{deviation * 100:+.3f} pp", deviation, abs(deviation) * 100)
+    if _is_integer(deviation):
+        absolute = f"{deviation:+,}"
+    elif kind is MetricKind.COUNT:
+        absolute = f"{deviation:+,.0f}"
+    else:
+        absolute = f"{deviation:+.4f}"
+
+    if kind in (MetricKind.COUNT, MetricKind.SCALE):
+        if abs(reference) <= _RELATIVE_ZERO_TOLERANCE:
+            return _Deviation(f"{absolute} (n/a)", deviation)
+        relative = deviation / abs(reference)
+        return _Deviation(f"{absolute} ({relative:+.2%})", deviation, abs(relative))
+    if kind is MetricKind.LOCATION:
+        if (
+            reference_std is None
+            or _is_missing(reference_std)
+            or reference_std <= _RELATIVE_ZERO_TOLERANCE
+        ):
+            return _Deviation(absolute, deviation)
+        standardized = deviation / reference_std
+        return _Deviation(
+            f"{absolute} ({standardized:+.2f} σ)", deviation, abs(standardized)
+        )
+    return _Deviation(absolute, deviation, abs(deviation))
+
+
+def _format_deviation(
+    reference, compare, kind: MetricKind, reference_std: float | None = None
+) -> str:
+    """Format the deviation ``compare - reference`` of a metric by its kind (see :func:`_deviation`)."""
+    return _deviation(reference, compare, kind, reference_std).text
+
+
+def _closest_and_farthest(
+    deviations: list[float | None],
+) -> tuple[set[int], set[int]]:
+    """Find the comparisons closest to and farthest from the reference.
+
+    Compares the absolute values of the deviations of one metric (all in the same unit).
+    Missing deviations (None) are ignored. Ties are all marked. Nothing is marked with
+    fewer than two deviations, or if all deviations are equally large.
+
+    :return: Indices of the closest and of the farthest comparisons
+    """
+    sizes = {i: abs(d) for i, d in enumerate(deviations) if d is not None}
+    if len(sizes) < 2:
+        return set(), set()
+    smallest = min(sizes.values())
+    largest = max(sizes.values())
+    if smallest == largest:
+        return set(), set()
+    closest = {i for i, size in sizes.items() if size == smallest}
+    farthest = {i for i, size in sizes.items() if size == largest}
+    return closest, farthest
+
+
+# deviation size (see _Deviation.size) at which a cell gets the full colour, per kind
+_FULL_COLOUR_AT = {
+    MetricKind.COUNT: 0.25,  # relative deviation
+    MetricKind.SCALE: 0.25,  # relative deviation
+    MetricKind.FRACTION: 5.0,  # percentage points
+    MetricKind.LOCATION: 1.0,  # reference standard deviations
+    MetricKind.BOUNDED_INDEX: 0.1,
+    MetricKind.UNITLESS: 0.5,
+}
+
+
+def _deviation_style(
+    deviation: _Deviation, kind: MetricKind, closest: bool, farthest: bool
+) -> str:
+    """CSS declarations for a deviation cell: background colour (see
+    :func:`_deviation_colour`), bold if closest to the reference, underlined if farthest."""
+    declarations = []
+    colour = _deviation_colour(deviation, kind)
+    if colour is not None:
+        declarations.append(f"background-color: {colour}")
+    if closest:
+        declarations.append("font-weight: bold")
+    if farthest:
+        declarations.append("text-decoration: underline")
+    return "; ".join(declarations)
+
+
+# diverging colours (colour-blind safe): below and above the reference
+_COLOUR_BELOW = (33, 102, 172)
+_COLOUR_ABOVE = (230, 97, 1)
+# opacity of the full colour; lower keeps the text readable
+_MAX_COLOUR_OPACITY = 0.6
+
+
+def _deviation_colour(deviation: _Deviation, kind: MetricKind) -> str | None:
+    """CSS background colour for a deviation, or None for no colour.
+
+    The hue gives the direction (blue below the reference, orange above), the opacity the
+    size, growing linearly up to the full colour at ``_FULL_COLOUR_AT[kind]``.
+    """
+    if deviation.size is None or deviation.absolute is None or deviation.absolute == 0:
+        return None
+    strength = min(deviation.size / _FULL_COLOUR_AT[kind], 1.0)
+    r, g, b = _COLOUR_BELOW if deviation.absolute < 0 else _COLOUR_ABOVE
+    return f"rgba({r}, {g}, {b}, {strength * _MAX_COLOUR_OPACITY:.3f})"
+
+
+def _summary_stats(
+    metric: Metric, percentiles: Sequence[float] | None = None
+) -> tuple[dict | None, list[dict], dict[str, MetricKind]]:
+    """Compute the summary statistics of a metric's reference (if any) and compare series.
+
+    Statistics that are missing (NaN or None) for every point cloud are left out.
+
+    :return: Statistics of the reference (None without reference), statistics of each
+        comparison, and the kind of each statistic
+    """
+    from pcfingerprint import stats
+
+    stats_reference = None
+    kinds: dict[str, MetricKind] = {}
+    if metric.reference is not None:
+        ref_pc, ref_attr = metric.reference
+        stats_reference, kinds = stats.compute_statistics(
+            pcfingerprint.pcfingerprint.get_attribute_data(ref_pc, ref_attr),
+            percentiles=percentiles,
+            return_kinds=True,
+        )
+    stats_compares = []
+    for pc, attr in metric.compares:
+        s_stats, s_kinds = stats.compute_statistics(
+            pcfingerprint.pcfingerprint.get_attribute_data(pc, attr),
+            percentiles=percentiles,
+            return_kinds=True,
+        )
+        stats_compares.append(s_stats)
+        # the kinds do not depend on the data, so they are the same for every cloud
+        kinds.update(s_kinds)
+
+    all_stats = (
+        [stats_reference] if stats_reference is not None else []
+    ) + stats_compares
+    keys = [k for k in all_stats[0] if not all(_is_missing(s[k]) for s in all_stats)]
+    stats_compares = [{k: s[k] for k in keys} for s in stats_compares]
+    if stats_reference is not None:
+        stats_reference = {k: stats_reference[k] for k in keys}
+    return stats_reference, stats_compares, kinds
 
 
 def _summary_stats_table(metric: Metric, percentiles: Sequence[float] | None = None):
     """Build a summary-statistics table for a metric's reference (if any) and compare series.
+
+    Each row is formatted by the kind of its statistic (see :func:`_format_by_kind`).
 
     :param metric: Metric to summarize
     :type metric: Metric
     :param percentiles: Percentiles (0-100) to add as rows, e.g. (5, 25, 50, 75, 95). None adds no percentile rows.
     :type percentiles: Sequence[float] | None
     """
-    from pcfingerprint import stats
+    stats_reference, stats_compares, kinds = _summary_stats(metric, percentiles)
+    return _metrics_table(
+        stats_reference,
+        stats_compares,
+        kinds,
+        caption=f"Summary statistics for {metric.display_name}",
+        label_column="Statistics",
+    )
 
-    stats_reference = None
-    if metric.reference is not None:
-        ref_pc, ref_attr = metric.reference
-        stats_reference = stats.compute_statistics(
-            pcfingerprint.pcfingerprint.get_attribute_data(ref_pc, ref_attr),
-            percentiles=percentiles,
-        )
-    stats_compares = [
-        stats.compute_statistics(
-            pcfingerprint.pcfingerprint.get_attribute_data(pc, attr),
-            percentiles=percentiles,
-        )
-        for pc, attr in metric.compares
-    ]
 
-    all_stats = (
-        [stats_reference] if stats_reference is not None else []
-    ) + stats_compares
-    keys = list(all_stats[0].keys())
-
-    def _is_null(value):
-        try:
-            return np.isnan(value)
-        except TypeError:
-            return pd.isnull(value)
-
-    keys_to_remove = [k for k in keys if all(_is_null(s[k]) for s in all_stats)]
-    keys = [k for k in keys if k not in keys_to_remove]
-
-    df = pd.DataFrame({"Statistics": keys})
-    if stats_reference is not None:
-        df["Reference"] = [stats_reference[k] for k in keys]
-        df["Reference"] = df["Reference"].astype(object)
-    for i, s_stats in enumerate(stats_compares):
-        col = f"Comparison {i + 1}"
-        df[col] = [s_stats[k] for k in keys]
-        df[col] = df[col].astype(object)
-
-    # row formatting: limit to four decimal places (mode stays as-is)
-    for k in keys:
-        if "mode" not in k:
-            df.loc[df["Statistics"] == k, df.columns != "Statistics"] = df.loc[
-                df["Statistics"] == k, df.columns != "Statistics"
-            ].map(lambda x: f"{x:.4f}")
-
-    return DataFrameTable(df, caption=f"Summary statistics for {metric.display_name}")
+def _summary_stats_content(metric: Metric, percentiles: Sequence[float] | None = None):
+    """Build the summary-statistics content for a metric: "Absolute" and "Deviations" tabs
+    with a reference, only the absolute table without (see :func:`_metrics_content`)."""
+    stats_reference, stats_compares, kinds = _summary_stats(metric, percentiles)
+    # locations are standardized by the standard deviation of the reference data
+    reference_std = (
+        stats_reference.get("std dev") if stats_reference is not None else None
+    )
+    return _metrics_content(
+        stats_reference,
+        stats_compares,
+        kinds,
+        caption=f"Summary statistics for {metric.display_name}",
+        label_column="Statistics",
+        reference_std=reference_std,
+    )
 
 
 def _histogram_content(report, metric: Metric, overlay: bool, vis_backend: str):
@@ -655,7 +1069,7 @@ def _render_metric(
     content = {}
 
     if summary_statistics and not metric.skip_summary:
-        content["table"] = _summary_stats_table(metric, summary_percentiles)
+        content["table"] = _summary_stats_content(metric, summary_percentiles)
 
     if "histogram" in visualizations or "histogram_overlay" in visualizations:
         overlay = "histogram_overlay" in visualizations
@@ -686,7 +1100,8 @@ def _add_metrics_to_section(
 
     :return: Whether any content was added to the section.
     """
-    tab_tables = Tabs()
+    # the tables can contain absolute/deviation tabs, so these tabs must allow nesting
+    tab_tables = _ScopedTabs()
     tab_hists = Tabs()
     tab_hists_per_class = Tabs()
     content_tables = {}
@@ -1192,10 +1607,11 @@ def generate_report(
         )
 
         # compute class distribution metrics
-        metrics_reference = stats.compute_class_distribution_metrics(
+        metrics_reference, kinds = stats.compute_class_distribution_metrics(
             reference_pc.classification,
             target_classes=unique_classes,
             class_mapping=class_mapping,
+            return_kinds=True,
         )
         metrics_compare = [
             stats.compute_class_distribution_metrics(
@@ -1206,9 +1622,10 @@ def generate_report(
             for compare_pc in compare_pcs
         ]
 
-        table = _metrics_table(
+        table = _metrics_content(
             metrics_reference,
             metrics_compare,
+            kinds,
             caption="Class Distribution Metrics",
             label_column="Metrics",
         )
@@ -1228,13 +1645,16 @@ def generate_report(
             z_min, z_max, height_bin_width, start=height_bin_start
         )
 
-        metrics_reference = stats.compute_height_bin_metrics(z_reference, bin_edges)
+        metrics_reference, kinds = stats.compute_height_bin_metrics(
+            z_reference, bin_edges, return_kinds=True
+        )
         metrics_compare = [
             stats.compute_height_bin_metrics(z, bin_edges) for z in z_compares
         ]
-        table = _metrics_table(
+        table = _metrics_content(
             metrics_reference,
             metrics_compare,
+            kinds,
             caption=(
                 f"Height Distribution Metrics: {len(bin_edges) - 1} height bins of "
                 f"width {height_bin_width:g}, bin 0 starting at z = {bin_edges[0]:g}"
@@ -1374,8 +1794,10 @@ def generate_report(
 
         logger.info("Computing return number metrics...")
         # compute return number statistics
-        metrics_reference = stats.compute_return_number_metrics(
-            reference_pc.return_number, reference_pc.number_of_returns
+        metrics_reference, kinds = stats.compute_return_number_metrics(
+            reference_pc.return_number,
+            reference_pc.number_of_returns,
+            return_kinds=True,
         )
         metrics_compare = [
             stats.compute_return_number_metrics(
@@ -1384,9 +1806,10 @@ def generate_report(
             for compare_pc in compare_pcs
         ]
 
-        table = _metrics_table(
+        table = _metrics_content(
             metrics_reference,
             metrics_compare,
+            kinds,
             caption="Return Number Metrics",
             label_column="Statistics",
         )
