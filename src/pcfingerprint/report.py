@@ -9,6 +9,7 @@ import http.server
 import logging
 import socketserver
 import webbrowser
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from importlib.resources import files
@@ -462,19 +463,27 @@ def _metrics_table(
     return DataFrameTable(df, caption=caption)
 
 
-def _summary_stats_table(metric: Metric):
-    """Build a summary-statistics table for a metric's reference (if any) and compare series."""
+def _summary_stats_table(metric: Metric, percentiles: Sequence[float] | None = None):
+    """Build a summary-statistics table for a metric's reference (if any) and compare series.
+
+    :param metric: Metric to summarize
+    :type metric: Metric
+    :param percentiles: Percentiles (0-100) to add as rows, e.g. (5, 25, 50, 75, 95). None adds no percentile rows.
+    :type percentiles: Sequence[float] | None
+    """
     from pcfingerprint import stats
 
     stats_reference = None
     if metric.reference is not None:
         ref_pc, ref_attr = metric.reference
         stats_reference = stats.compute_statistics(
-            pcfingerprint.pcfingerprint.get_attribute_data(ref_pc, ref_attr)
+            pcfingerprint.pcfingerprint.get_attribute_data(ref_pc, ref_attr),
+            percentiles=percentiles,
         )
     stats_compares = [
         stats.compute_statistics(
-            pcfingerprint.pcfingerprint.get_attribute_data(pc, attr)
+            pcfingerprint.pcfingerprint.get_attribute_data(pc, attr),
+            percentiles=percentiles,
         )
         for pc, attr in metric.compares
     ]
@@ -619,12 +628,13 @@ def _render_metric(
     visualizations: list,
     vis_backend: str,
     class_mapping: dict | None,
+    summary_percentiles: Sequence[float] | None = None,
 ) -> dict:
     """Render one metric's requested content pieces (table / histogram / histogram-per-class)."""
     content = {}
 
     if summary_statistics and not metric.skip_summary:
-        content["table"] = _summary_stats_table(metric)
+        content["table"] = _summary_stats_table(metric, summary_percentiles)
 
     if "histogram" in visualizations or "histogram_overlay" in visualizations:
         overlay = "histogram_overlay" in visualizations
@@ -649,6 +659,7 @@ def _add_metrics_to_section(
     visualizations: list,
     vis_backend: str,
     class_mapping: dict | None,
+    summary_percentiles: Sequence[float] | None = None,
 ) -> bool:
     """Render ``metrics`` and attach non-empty table/histogram/per-class tabs to ``section``.
 
@@ -669,6 +680,7 @@ def _add_metrics_to_section(
             visualizations=visualizations,
             vis_backend=vis_backend,
             class_mapping=class_mapping,
+            summary_percentiles=summary_percentiles,
         )
         if "table" in content:
             content_tables[metric.key] = content["table"]
@@ -697,6 +709,7 @@ def generate_report(
     attribute_list: list[str],
     distance_list: list[str] | None = None,
     summary_statistics: bool = True,
+    summary_percentiles: Sequence[float] | None = None,
     outlier_statistics: bool = False,
     return_number_metrics: bool = False,
     class_distribution: bool = False,
@@ -719,6 +732,8 @@ def generate_report(
     :type distance_list: list[str]
     :param summary_statistics: Whether to include summary statistics tables.
     :type summary_statistics: bool
+    :param summary_percentiles: Percentiles (0-100) to add to the summary statistics tables, e.g. (5, 25, 50, 75, 95). None adds no percentile rows.
+    :type summary_percentiles: Sequence[float] | None
     :param return_number_metrics: Whether to include return-number metrics.
     :type return_number_metrics: bool
     :param class_distribution: Whether to include class distribution metrics.
@@ -864,6 +879,7 @@ def generate_report(
         section,
         attribute_metrics,
         summary_statistics=summary_statistics,
+        summary_percentiles=summary_percentiles,
         visualizations=visualizations,
         vis_backend=vis_backend,
         class_mapping=class_mapping,
@@ -1077,6 +1093,7 @@ def generate_report(
             section,
             distance_metrics,
             summary_statistics=summary_statistics,
+            summary_percentiles=summary_percentiles,
             visualizations=visualizations,
             vis_backend=vis_backend,
             class_mapping=class_mapping,

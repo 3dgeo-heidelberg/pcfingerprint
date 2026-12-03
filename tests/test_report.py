@@ -1,4 +1,29 @@
-from pcfingerprint.report import _metrics_table
+import numpy as np
+
+import pcfingerprint
+from pcfingerprint.report import Metric, _metrics_table, _summary_stats_table
+
+
+def _z_metric():
+    z_ref = np.arange(101, dtype=float)
+    z_cmp = np.arange(101, dtype=float) * 2
+    ref = pcfingerprint.PointCloud(coords=np.column_stack([z_ref, z_ref, z_ref]))
+    cmp = pcfingerprint.PointCloud(coords=np.column_stack([z_cmp, z_cmp, z_cmp]))
+    return Metric(
+        key="z", display_name="z", reference=(ref, "z"), compares=[(cmp, "z")]
+    )
+
+
+def test_summary_stats_table_without_percentiles():
+    df = _summary_stats_table(_z_metric()).table_df
+    assert "p50" not in list(df["Statistics"])
+
+
+def test_summary_stats_table_with_percentiles():
+    df = _summary_stats_table(_z_metric(), percentiles=(5, 95)).table_df
+    rows = df.set_index("Statistics")
+    assert list(rows.loc["p5"]) == ["5.0000", "10.0000"]
+    assert list(rows.loc["p95"]) == ["95.0000", "190.0000"]
 
 
 def test_metrics_table_layout_and_formatting():

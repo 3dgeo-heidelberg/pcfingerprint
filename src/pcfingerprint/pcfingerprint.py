@@ -712,6 +712,7 @@ class PointCloudPair:
         attribute_list: list[str] | None,
         distance_list: list[str] | None = None,
         summary_statistics: bool = True,
+        summary_percentiles: Sequence[float] | None = None,
         class_distribution: bool = False,
         outlier_statistics: bool = False,
         return_number_metrics: bool = False,
@@ -731,6 +732,8 @@ class PointCloudPair:
         :type distance_list: list[str] | None
         :param summary_statistics: Whether to include summary statistics tables. Default is True.
         :type summary_statistics: bool
+        :param summary_percentiles: Percentiles (0-100) to add as rows to the summary statistics tables, e.g. (5, 25, 50, 75, 95). Only used if ``summary_statistics`` is True. Default is None (no percentile rows).
+        :type summary_percentiles: Sequence[float] | None
         :param class_distribution: Whether to include class distribution metrics. Requires the classification attribute. Default is False.
         :type class_distribution: bool
         :param outlier_statistics: Whether to include outlier statistics. Requires that statistical outlier removal was computed for all point clouds, see :meth:`compute_statistical_outlier_removal`. Default is False.
@@ -790,6 +793,7 @@ class PointCloudPair:
             expanded_attribute_list,
             distance_list=expanded_distance_list,
             summary_statistics=summary_statistics,
+            summary_percentiles=summary_percentiles,
             outlier_statistics=outlier_statistics,
             return_number_metrics=return_number_metrics,
             class_distribution=class_distribution,

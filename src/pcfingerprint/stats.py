@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 
 import numpy as np
 import pandas as pd
@@ -9,7 +10,11 @@ logger = logging.getLogger("pcfingerprint")
 
 
 def compute_statistics(
-    data: np.ndarray, location_stats=True, spread_stats=True, shape_stats=False
+    data: np.ndarray,
+    location_stats=True,
+    spread_stats=True,
+    shape_stats=False,
+    percentiles: Sequence[float] | None = None,
 ) -> dict:
     """Compute summary statistics for a given data array
 
@@ -21,6 +26,9 @@ def compute_statistics(
     :type spread_stats: bool
     :param shape_stats: Whether to compute shape statistics (skewness, kurtosis)
     :type shape_stats: bool
+    :param percentiles: Percentiles to compute, each between 0 and 100, e.g. (5, 25, 50, 75, 95).
+        They are added under the keys "p5", "p25", etc. If None (default), no percentiles are computed.
+    :type percentiles: Sequence[float] | None
 
     :return: Dictionary of computed statistics
     :rtype: dict
@@ -49,6 +57,9 @@ def compute_statistics(
             "cov": std / mean if mean != 0 else np.nan,
         }
         stats.update(spread_stats)
+    if percentiles:
+        values = np.nanpercentile(data, percentiles)
+        stats.update({f"p{q:g}": value for q, value in zip(percentiles, values)})
     if shape_stats:
         shape_stats = {
             "skewness": pd.Series(data).skew(),
