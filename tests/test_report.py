@@ -1,8 +1,19 @@
 import numpy as np
 import pytest
+from numerous.html_report_generator import DataFrameTable
 
 import pcfingerprint
-from pcfingerprint.report import Metric, _metrics_table, _summary_stats_table
+from pcfingerprint.report import (
+    DEVIATION_NOTE,
+    Metric,
+    _deviations_table,
+    _format_deviation,
+    _metrics_content,
+    _metrics_table,
+    _ScopedTabs,
+    _summary_stats_content,
+    _summary_stats_table,
+)
 from pcfingerprint.stats import MetricKind
 
 
@@ -351,3 +362,149 @@ def test_report_transect_several_positions(
     else:
         assert "select with the slider" in html
         assert "transect_x_z.html" in html
+
+
+@pytest.mark.parametrize(
+    "reference,compare,kind,expected",
+    [
+        # counts: absolute and relative
+        (1000, 1100, MetricKind.COUNT, "+100 (+10.00%)"),
+        (np.int64(2000), np.int64(500), MetricKind.COUNT, "-1,500 (-75.00%)"),
+        (0, 5, MetricKind.COUNT, "+5 (n/a)"),
+        # spreads: absolute and relative
+        (2.0, 2.5, MetricKind.SCALE, "+0.5000 (+25.00%)"),
+        (0.0, 0.1, MetricKind.SCALE, "+0.1000 (n/a)"),
+        # fractions: percentage points
+        (0.5, 0.4875, MetricKind.FRACTION, "-1.250 pp"),
+        (1, 0, MetricKind.FRACTION, "-100.000 pp"),
+        # location and unit-free statistics: absolute only
+        (10.0, 10.4, MetricKind.LOCATION, "+0.4000"),
+        (-3.0, -5.0, MetricKind.LOCATION, "-2.0000"),
+        (0.25, 0.75, MetricKind.BOUNDED_INDEX, "+0.5000"),
+        (0.0, -0.3, MetricKind.UNITLESS, "-0.3000"),
+        # integer location values (e.g. mode, min/max of integer data)
+        (1200, 3, MetricKind.LOCATION, "-1,197"),
+        # unsigned integers do not wrap around
+        (np.uint16(10), np.uint16(5), MetricKind.LOCATION, "-5"),
+        # missing values
+        (np.nan, 1.0, MetricKind.SCALE, "n/a"),
+        (1.0, np.nan, MetricKind.FRACTION, "n/a"),
+        (3, None, MetricKind.LOCATION, "n/a"),
+    ],
+)
+def test_format_deviation(reference, compare, kind, expected):
+    assert _format_deviation(reference, compare, kind) == expected
+
+
+def test_deviations_table():
+    table = _deviations_table(
+        {"total points": 1000, "fraction of x": 0.5, "mean": 2.0},
+        [
+            {"total points": 1500, "fraction of x": 0.25, "mean": 1.5},
+            {"total points": 1000, "fraction of x": 0.5, "mean": 2.0},
+        ],
+        {
+            "total points": MetricKind.COUNT,
+            "fraction of x": MetricKind.FRACTION,
+            "mean": MetricKind.LOCATION,
+        },
+        caption="c",
+        label_column="Label",
+    )
+    df = table.table_df
+    assert list(df.columns) == ["Label", "Reference", "Comparison 1", "Comparison 2"]
+    rows = df.set_index("Label")
+    # the reference column keeps the absolute reference values
+    assert list(rows["Reference"]) == ["1,000", "50.000%", "2.0000"]
+    assert list(rows["Comparison 1"]) == ["+500 (+50.00%)", "-25.000 pp", "-0.5000"]
+    assert list(rows["Comparison 2"]) == ["+0 (+0.00%)", "+0.000 pp", "+0.0000"]
+    assert table.caption.notes == [DEVIATION_NOTE]
+
+
+def test_deviations_table_missing_kind_raises():
+    with pytest.raises(ValueError, match="b"):
+        _deviations_table(
+            {"a": 1.0, "b": 2.0},
+            [{"a": 1.0, "b": 2.0}],
+            {"a": MetricKind.LOCATION},
+            caption="c",
+        )
+
+
+def test_metrics_content_with_reference_has_absolute_and_deviation_tabs():
+    content = _metrics_content(
+        {"a": 1.0}, [{"a": 2.0}], {"a": MetricKind.LOCATION}, caption="c"
+    )
+    assert isinstance(content, _ScopedTabs)
+    assert list(content.tabs) == ["Absolute", "Deviations"]
+    assert list(content.tabs["Absolute"].table_df["Comparison 1"]) == ["2.0000"]
+    assert list(content.tabs["Deviations"].table_df["Comparison 1"]) == ["+1.0000"]
+
+
+def test_metrics_content_without_reference_is_absolute_table():
+    content = _metrics_content(
+        None, [{"a": 1.0}, {"a": 2.0}], {"a": MetricKind.LOCATION}, caption="c"
+    )
+    assert isinstance(content, DataFrameTable)
+    assert list(content.table_df.columns) == ["Metrics", "Comparison 1", "Comparison 2"]
+
+
+def test_summary_stats_content_with_reference():
+    content = _summary_stats_content(_z_metric(), percentiles=(50,))
+    assert isinstance(content, _ScopedTabs)
+    deviations = content.tabs["Deviations"].table_df.set_index("Statistics")
+    # z of the comparison is twice the reference z (0 to 100)
+    assert deviations.loc["mean", "Comparison 1"] == "+50.0000"
+    assert deviations.loc["std dev", "Comparison 1"].endswith("(+100.00%)")
+    assert deviations.loc["p50", "Comparison 1"] == "+50.0000"
+
+
+def test_summary_stats_content_without_reference():
+    metric = _z_metric()
+    metric.reference = None
+    content = _summary_stats_content(metric)
+    assert isinstance(content, DataFrameTable)
+    assert "Reference" not in content.table_df.columns
+
+
+def test_summary_stats_table_without_reference():
+    metric = _z_metric()
+    metric.reference = None
+    df = _summary_stats_table(metric).table_df
+    assert list(df.columns) == ["Statistics", "Comparison 1"]
+
+
+class _FakeReport:
+    table_number = 0
+
+
+def test_scoped_tabs_only_switch_their_own_children():
+    inner = _ScopedTabs()
+    inner.add_tabs({"Absolute": "<p>abs</p>", "Deviations": "<p>dev</p>"})
+    outer = _ScopedTabs()
+    outer.add_tabs({"z": inner, "intensity": "<p>i</p>"})
+    html = outer._as_html(_FakeReport())
+    # each tabs block has its own root and script, and the scripts only select
+    # direct children of their root, so switching the outer tabs keeps the inner ones
+    assert f'id="tabs_{outer.id}"' in html
+    assert f'id="tabs_{inner.id}"' in html
+    assert html.count(":scope > .tabcontent") == 2
+    assert "getElementsByClassName" not in html
+    for label in ["Absolute", "Deviations", "z", "intensity"]:
+        assert f">{label}</button>" in html
+
+
+def test_report_metric_tables_have_deviation_tabs(tmp_path, pc_pair_with_coords):
+    pc_pair_with_coords.generate_report(
+        output_folder=tmp_path,
+        attribute_list=["z"],
+        summary_statistics=True,
+        height_metrics=True,
+        visualizations=[],
+        preview=False,
+    )
+    html = _report_html(tmp_path)
+    assert ">Absolute</button>" in html
+    assert ">Deviations</button>" in html
+    assert "Height Distribution Metrics: " in html
+    assert "deviations from the reference" in html
