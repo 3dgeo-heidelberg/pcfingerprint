@@ -9,6 +9,7 @@ import http.server
 import logging
 import socketserver
 import webbrowser
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from importlib.resources import files
@@ -409,19 +410,91 @@ def _distance_metrics(
     return metrics
 
 
-def _summary_stats_table(metric: Metric):
-    """Build a summary-statistics table for a metric's reference (if any) and compare series."""
+def _metrics_table(
+    metrics_reference: dict,
+    metrics_compare: list[dict],
+    caption: str,
+    label_column: str = "Metrics",
+) -> DataFrameTable:
+    """Build a table of scalar metrics with one column per point cloud.
+
+    Rows are taken from the keys of ``metrics_reference``. Values are formatted
+    by key name: keys containing "fraction" as percentages, keys containing
+    "number" (or equal to "total points") as integers with thousand separators,
+    other numbers with four decimal places. Missing values (NaN) are shown as "n/a".
+
+    :param metrics_reference: Metrics of the reference point cloud
+    :type metrics_reference: dict
+    :param metrics_compare: Metrics of each comparison point cloud, same keys as the reference
+    :type metrics_compare: list[dict]
+    :param caption: Table caption
+    :type caption: str
+    :param label_column: Header of the column holding the metric names
+    :type label_column: str
+
+    :return: Formatted table
+    :rtype: DataFrameTable
+    """
+    keys = list(metrics_reference.keys())
+    df = pd.DataFrame(
+        {
+            label_column: keys,
+            "Reference": [metrics_reference[k] for k in keys],
+        }
+    )
+    df["Reference"] = df["Reference"].astype(object)
+    # add a column for each comparison pc
+    for i, s_metrics in enumerate(metrics_compare):
+        df[f"Comparison {i + 1}"] = [s_metrics[k] for k in keys]
+        df[f"Comparison {i + 1}"] = df[f"Comparison {i + 1}"].astype(object)
+    # row formatting
+    value_columns = df.columns != label_column
+    for k in keys:
+        rows = df[label_column] == k
+        if "fraction" in k:
+            fmt = "{:.3%}"
+        elif "number" in k or k == "total points":
+            # as integer with comma as thousand separator
+            fmt = "{:,.0f}"
+        else:
+            fmt = "{:.4f}"
+        df.loc[rows, value_columns] = df.loc[rows, value_columns].map(
+            partial(_format_metric_value, fmt=fmt)
+        )
+    return DataFrameTable(df, caption=caption)
+
+
+def _format_metric_value(value, fmt: str) -> str:
+    """Format a numeric table value with ``fmt``; NaN becomes "n/a", non-numbers are kept as text."""
+    try:
+        if np.isnan(value):
+            return "n/a"
+    except TypeError:
+        return str(value)
+    return fmt.format(value)
+
+
+def _summary_stats_table(metric: Metric, percentiles: Sequence[float] | None = None):
+    """Build a summary-statistics table for a metric's reference (if any) and compare series.
+
+    :param metric: Metric to summarize
+    :type metric: Metric
+    :param percentiles: Percentiles (0-100) to add as rows, e.g. (5, 25, 50, 75, 95). None adds no percentile rows.
+    :type percentiles: Sequence[float] | None
+    """
     from pcfingerprint import stats
 
     stats_reference = None
     if metric.reference is not None:
         ref_pc, ref_attr = metric.reference
         stats_reference = stats.compute_statistics(
-            pcfingerprint.pcfingerprint.get_attribute_data(ref_pc, ref_attr)
+            pcfingerprint.pcfingerprint.get_attribute_data(ref_pc, ref_attr),
+            percentiles=percentiles,
         )
     stats_compares = [
         stats.compute_statistics(
-            pcfingerprint.pcfingerprint.get_attribute_data(pc, attr)
+            pcfingerprint.pcfingerprint.get_attribute_data(pc, attr),
+            percentiles=percentiles,
         )
         for pc, attr in metric.compares
     ]
@@ -566,12 +639,13 @@ def _render_metric(
     visualizations: list,
     vis_backend: str,
     class_mapping: dict | None,
+    summary_percentiles: Sequence[float] | None = None,
 ) -> dict:
     """Render one metric's requested content pieces (table / histogram / histogram-per-class)."""
     content = {}
 
     if summary_statistics and not metric.skip_summary:
-        content["table"] = _summary_stats_table(metric)
+        content["table"] = _summary_stats_table(metric, summary_percentiles)
 
     if "histogram" in visualizations or "histogram_overlay" in visualizations:
         overlay = "histogram_overlay" in visualizations
@@ -596,6 +670,7 @@ def _add_metrics_to_section(
     visualizations: list,
     vis_backend: str,
     class_mapping: dict | None,
+    summary_percentiles: Sequence[float] | None = None,
 ) -> bool:
     """Render ``metrics`` and attach non-empty table/histogram/per-class tabs to ``section``.
 
@@ -616,6 +691,7 @@ def _add_metrics_to_section(
             visualizations=visualizations,
             vis_backend=vis_backend,
             class_mapping=class_mapping,
+            summary_percentiles=summary_percentiles,
         )
         if "table" in content:
             content_tables[metric.key] = content["table"]
@@ -637,6 +713,56 @@ def _add_metrics_to_section(
     return bool(content_tables or content_hists or content_hists_per_class)
 
 
+def _vertical_profile_figure(
+    report, metrics: list[dict], bin_edges: np.ndarray, vis_backend: str
+):
+    """Plot the vertical profiles from height bin metrics, save the figure and return the report figure.
+
+    :param report: Report the figure is saved for
+    :param metrics: Height bin metrics (see :func:`stats.compute_height_bin_metrics`), reference first
+    :type metrics: list[dict]
+    :param bin_edges: Height bin edges used for the metrics
+    :type bin_edges: np.ndarray
+    :param vis_backend: "matplotlib" or "plotly"
+    :type vis_backend: str
+    """
+    n_bins = len(bin_edges) - 1
+    profiles = [
+        np.array(
+            [m[f"fraction of points in height bin {i}"] for i in range(n_bins)],
+            dtype=float,
+        )
+        for m in metrics
+    ]
+    labels = ["Reference Point Cloud"] + [
+        f"Comparison Point Cloud {i + 1}" for i in range(len(metrics) - 1)
+    ]
+    caption = "Vertical profile: fraction of points per height bin"
+
+    if vis_backend == "matplotlib":
+        from pcfingerprint.vis_matplotlib import plot_vertical_profile
+
+        fig = plot_vertical_profile(profiles, bin_edges, labels)
+        fig_file = report.target_folder / IMG_FOLDER / "vertical_profile.png"
+        fig.savefig(fig_file, format="png")
+        plt.close(fig)
+        return MatplotlibFigure(
+            image_path=fig_file.relative_to(report.target_folder), caption=caption
+        )
+    elif vis_backend == "plotly":
+        from pcfingerprint.vis_plotly import plot_vertical_profile
+
+        fig = plot_vertical_profile(profiles, bin_edges, labels)
+        fig_file = report.target_folder / IMG_FOLDER / "vertical_profile.html"
+        fig.write_html(fig_file, config={"responsive": True})
+        return IFrameFigure(
+            html_path=fig_file.relative_to(report.target_folder), caption=caption
+        )
+    raise NotImplementedError(
+        f"Visualization backend {vis_backend} not supported for the vertical profile."
+    )
+
+
 def generate_report(
     reference_pc,
     compare_pcs: list,
@@ -644,9 +770,13 @@ def generate_report(
     attribute_list: list[str],
     distance_list: list[str] | None = None,
     summary_statistics: bool = True,
+    summary_percentiles: Sequence[float] | None = None,
     outlier_statistics: bool = False,
     return_number_metrics: bool = False,
     class_distribution: bool = False,
+    height_metrics: bool = False,
+    height_bin_width: float = 1.0,
+    height_bin_start: float | None = None,
     class_mapping: dict[int, str] | None = None,
     visualizations: list[str] | None = None,
     vis_backend: str = "matplotlib",
@@ -666,10 +796,18 @@ def generate_report(
     :type distance_list: list[str]
     :param summary_statistics: Whether to include summary statistics tables.
     :type summary_statistics: bool
+    :param summary_percentiles: Percentiles (0-100) to add to the summary statistics tables, e.g. (5, 25, 50, 75, 95). None adds no percentile rows.
+    :type summary_percentiles: Sequence[float] | None
     :param return_number_metrics: Whether to include return-number metrics.
     :type return_number_metrics: bool
     :param class_distribution: Whether to include class distribution metrics.
     :type class_distribution: bool
+    :param height_metrics: Whether to include height distribution metrics (points per height bin and vertical entropy) and a vertical profile plot, computed from z as stored.
+    :type height_metrics: bool
+    :param height_bin_width: Width of the height bins. The bins cover the z range of all point clouds and are the same for all point clouds.
+    :type height_bin_width: float
+    :param height_bin_start: First height bin edge. If None, the bins are centred on multiples of the bin width, starting at the largest ``(k + 0.5) * height_bin_width`` not above the minimum z (see :func:`stats.compute_height_bin_edges`).
+    :type height_bin_start: float | None
     :param visualizations: Visualization types to include.
     :type visualizations: list[str]
     :param vis_backend: Visualization backend to use.
@@ -686,8 +824,7 @@ def generate_report(
     output_path = Path(output_folder)
     output_path.mkdir(parents=True, exist_ok=True)
 
-    if summary_statistics or return_number_metrics:
-        from pcfingerprint import stats
+    from pcfingerprint import stats
 
     # Create report
     filename = "index.html"
@@ -811,6 +948,7 @@ def generate_report(
         section,
         attribute_metrics,
         summary_statistics=summary_statistics,
+        summary_percentiles=summary_percentiles,
         visualizations=visualizations,
         vis_backend=vis_backend,
         class_mapping=class_mapping,
@@ -905,34 +1043,50 @@ def generate_report(
             for compare_pc in compare_pcs
         ]
 
-        # create a pandas dataframe from this
-        keys = metrics_reference.keys()
-        df = pd.DataFrame(
-            {
-                "Metrics": keys,
-                "Reference": [metrics_reference[k] for k in keys],
-            }
+        table = _metrics_table(
+            metrics_reference,
+            metrics_compare,
+            caption="Class Distribution Metrics",
+            label_column="Metrics",
         )
-        df["Reference"] = df["Reference"].astype(object)
-        # add a column for each comparison pc
-        for i, s_metrics in enumerate(metrics_compare):
-            df[f"Comparison {i + 1}"] = [s_metrics[k] for k in keys]
-            df[f"Comparison {i + 1}"] = df[f"Comparison {i + 1}"].astype(object)
-        # row formatting
-        for k in keys:
-            if "fraction" in k:
-                df.loc[df["Metrics"] == k, df.columns != "Metrics"] = df.loc[
-                    df["Metrics"] == k, df.columns != "Metrics"
-                ].map(lambda x: f"{x:.3%}")
-            elif "number" in k or k == "total points":
-                # as integer with comma as thousand separator
-                df.loc[df["Metrics"] == k, df.columns != "Metrics"] = df.loc[
-                    df["Metrics"] == k, df.columns != "Metrics"
-                ].map(lambda x: f"{int(x):,}")
-        table = DataFrameTable(df, caption="Class Distribution Metrics")
 
         section.add_content({"class_distribution_table": table})
         block_content["section_class_distribution_metrics"] = section
+
+    if height_metrics:
+        section = Section(section_title="Height Distribution Metrics")
+        logger.info("Computing height distribution metrics...")
+        z_reference = reference_pc.coords[:, 2]
+        z_compares = [compare_pc.coords[:, 2] for compare_pc in compare_pcs]
+        # shared bin edges, so that the metrics are comparable between point clouds
+        z_min = min(np.nanmin(z) for z in [z_reference] + z_compares)
+        z_max = max(np.nanmax(z) for z in [z_reference] + z_compares)
+        bin_edges = stats.compute_height_bin_edges(
+            z_min, z_max, height_bin_width, start=height_bin_start
+        )
+
+        metrics_reference = stats.compute_height_bin_metrics(z_reference, bin_edges)
+        metrics_compare = [
+            stats.compute_height_bin_metrics(z, bin_edges) for z in z_compares
+        ]
+        table = _metrics_table(
+            metrics_reference,
+            metrics_compare,
+            caption=(
+                f"Height Distribution Metrics: {len(bin_edges) - 1} height bins of "
+                f"width {height_bin_width:g}, bin 0 starting at z = {bin_edges[0]:g}"
+            ),
+            label_column="Metrics",
+        )
+        profile_figure = _vertical_profile_figure(
+            report,
+            [metrics_reference] + metrics_compare,
+            bin_edges,
+            vis_backend,
+        )
+        section.add_content({"vertical_profile": profile_figure})
+        section.add_content({"height_distribution_table": table})
+        block_content["section_height_distribution_metrics"] = section
 
     # section for distance metrics
     if distance_list is not None and len(distance_list) > 0:
@@ -1043,6 +1197,7 @@ def generate_report(
             section,
             distance_metrics,
             summary_statistics=summary_statistics,
+            summary_percentiles=summary_percentiles,
             visualizations=visualizations,
             vis_backend=vis_backend,
             class_mapping=class_mapping,
@@ -1066,31 +1221,12 @@ def generate_report(
             for compare_pc in compare_pcs
         ]
 
-        # create a pandas dataframe from this
-        keys = metrics_reference.keys()
-        df = pd.DataFrame(
-            {
-                "Statistics": keys,
-                "Reference": [metrics_reference[k] for k in keys],
-            }
+        table = _metrics_table(
+            metrics_reference,
+            metrics_compare,
+            caption="Return Number Metrics",
+            label_column="Statistics",
         )
-        df["Reference"] = df["Reference"].astype(object)
-        # add a column for each comparison pc
-        for i, s_metrics in enumerate(metrics_compare):
-            df[f"Comparison {i + 1}"] = [s_metrics[k] for k in keys]
-            df[f"Comparison {i + 1}"] = df[f"Comparison {i + 1}"].astype(object)
-        # row formatting
-        for k in keys:
-            if "fraction" in k:
-                df.loc[df["Statistics"] == k, df.columns != "Statistics"] = df.loc[
-                    df["Statistics"] == k, df.columns != "Statistics"
-                ].map(lambda x: f"{x:.3%}")
-            elif "number" in k:
-                # as integer with comma as thousand separator
-                df.loc[df["Statistics"] == k, df.columns != "Statistics"] = df.loc[
-                    df["Statistics"] == k, df.columns != "Statistics"
-                ].map(lambda x: f"{int(x):,}")
-        table = DataFrameTable(df, caption="Return Number Metrics")
 
         section.add_content({"return_number_table": table})
         block_content["section_return_number_metrics"] = section

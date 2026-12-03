@@ -712,9 +712,13 @@ class PointCloudPair:
         attribute_list: list[str] | None,
         distance_list: list[str] | None = None,
         summary_statistics: bool = True,
+        summary_percentiles: Sequence[float] | None = None,
         class_distribution: bool = False,
         outlier_statistics: bool = False,
         return_number_metrics: bool = False,
+        height_metrics: bool = False,
+        height_bin_width: float = 1.0,
+        height_bin_start: float | None = None,
         visualizations: list[str] | None = None,
         vis_backend: str = "matplotlib",
         preview: bool = True,
@@ -731,12 +735,20 @@ class PointCloudPair:
         :type distance_list: list[str] | None
         :param summary_statistics: Whether to include summary statistics tables. Default is True.
         :type summary_statistics: bool
+        :param summary_percentiles: Percentiles (0-100) to add as rows to the summary statistics tables, e.g. (5, 25, 50, 75, 95). Only used if ``summary_statistics`` is True. Default is None (no percentile rows).
+        :type summary_percentiles: Sequence[float] | None
         :param class_distribution: Whether to include class distribution metrics. Requires the classification attribute. Default is False.
         :type class_distribution: bool
         :param outlier_statistics: Whether to include outlier statistics. Requires that statistical outlier removal was computed for all point clouds, see :meth:`compute_statistical_outlier_removal`. Default is False.
         :type outlier_statistics: bool
         :param return_number_metrics: Whether to include return-number metrics. Default is False.
         :type return_number_metrics: bool
+        :param height_metrics: Whether to include height distribution metrics: number and fraction of points per height bin, the normalized vertical entropy, and a vertical profile plot (fraction of points per height bin, one line per point cloud). Heights are the z values as stored (see ``shift_z``). Default is False.
+        :type height_metrics: bool
+        :param height_bin_width: Width of the height bins, in the units of z. The bins cover the z range of all point clouds in the report and are the same for all point clouds. Bins are numbered from 0 (lowest) upwards; the report caption states where bin 0 starts. Default is 1.0.
+        :type height_bin_width: float
+        :param height_bin_start: First height bin edge. If None (default), the bins are centred on multiples of the bin width (e.g. -0.5 to 0.5, 0.5 to 1.5, ... for a width of 1), starting with the bin that contains the minimum z. This keeps a flat ground at a round height such as z = 0 inside one bin. Set it for terrain at a non-round height, e.g. ``ground_z - height_bin_width / 2``. Points below a given start are counted as outside the height bins.
+        :type height_bin_start: float | None
         :param visualizations: Visualization types to include: "histogram", "histogram_overlay", "histogram_per_class", "3d_scatter" and "3d_scatter_distances". If None, ["histogram_overlay"] is used.
         :type visualizations: list[str] | None
         :param vis_backend: Visualization backend, "matplotlib" or "plotly". Default is "matplotlib".
@@ -790,9 +802,13 @@ class PointCloudPair:
             expanded_attribute_list,
             distance_list=expanded_distance_list,
             summary_statistics=summary_statistics,
+            summary_percentiles=summary_percentiles,
             outlier_statistics=outlier_statistics,
             return_number_metrics=return_number_metrics,
             class_distribution=class_distribution,
+            height_metrics=height_metrics,
+            height_bin_width=height_bin_width,
+            height_bin_start=height_bin_start,
             class_mapping=self.class_mapping,
             visualizations=visualizations,
             vis_backend=vis_backend,

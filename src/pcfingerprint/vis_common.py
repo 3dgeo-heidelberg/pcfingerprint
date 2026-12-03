@@ -272,3 +272,26 @@ def classification_color_mapping(values_list: list) -> tuple[np.ndarray, list[st
     colors = px.colors.qualitative.Set1
     mapped_colors = [colors[i % len(colors)] for i in range(len(class_values))]
     return class_values, mapped_colors
+
+
+def vertical_profile_steps(fractions, bin_edges) -> tuple[np.ndarray, np.ndarray]:
+    """Return the outline of a vertical profile as step-line coordinates.
+
+    Each bin becomes a vertical segment at its fraction, spanning the bin from its
+    lower to its upper edge; consecutive bins are joined by horizontal segments.
+
+    :param fractions: Fraction of points per bin, one value per bin
+    :type fractions: sequence or np.ndarray
+    :param bin_edges: Bin edges, one more than the number of bins
+    :type bin_edges: sequence or np.ndarray
+
+    :return: x (fractions) and y (heights) coordinates of the step line
+    :rtype: tuple[np.ndarray, np.ndarray]
+    """
+    fractions = np.asarray(fractions, dtype=float)
+    bin_edges = np.asarray(bin_edges, dtype=float)
+    if bin_edges.shape[0] != fractions.shape[0] + 1:
+        raise ValueError("bin_edges must have one more entry than fractions")
+    x = np.repeat(fractions, 2)
+    y = np.column_stack([bin_edges[:-1], bin_edges[1:]]).ravel()
+    return x, y
